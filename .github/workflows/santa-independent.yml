@@ -53,8 +53,8 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install Kaggle CLI
-        run: python -m pip install 'kaggle==2.2.5' 'six==1.17.0'
+      - name: Install Kaggle CLI and Hansen packages
+        run: python -m pip install 'kaggle==2.2.5' 'six==1.17.0' 'sympy>=1.14'
 
       - name: Require the Windows C# compiler
         run: |
