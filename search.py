@@ -72,14 +72,28 @@ def lower_bound(puzzle):
     return len(set(puzzle.targets) - set(puzzle.seeds))
 
 
+def slack_gap(key, puzzles, merged, reference):
+    """Prefer the distance behind a public length. Otherwise use the simple bound."""
+    if key in reference:
+        return merged[key] - reference[key]
+    return merged[key] - lower_bound(puzzles[key])
+
+
 def slack_cohort(args, puzzles, merged):
-    """Search the puzzles farthest above the one-new-value-per-instruction bound."""
+    """Search the puzzles with the largest remaining gap, one rotating window at a time."""
     excluded = held_out(args)
-    tight = {key for key, count in merged.items() if count == lower_bound(puzzles[key])}
-    ranked = sorted(set(merged) - excluded - tight,
-                    key=lambda key: (-(merged[key] - lower_bound(puzzles[key])), key))
+    reference = getattr(args, "reference_lengths", None) or {}
+    ranked = sorted((key for key in set(merged) - excluded if slack_gap(key, puzzles, merged, reference) > 0),
+                    key=lambda key: (-slack_gap(key, puzzles, merged, reference), key))
     limit = 40 if args.limit is None else args.limit
-    return {"slack": ranked[:limit]}, len(tight)
+    offset = getattr(args, "offset", 0) or 0
+    if not ranked:
+        picked = []
+    else:
+        start = offset % len(ranked)
+        picked = [ranked[(start + index) % len(ranked)] for index in range(min(limit, len(ranked)))]
+    tight = sum(slack_gap(key, puzzles, merged, reference) <= 0 for key in merged)
+    return {"slack": picked}, tight
 
 
 def cohort(args, puzzles, alternatives, recent, merged):
