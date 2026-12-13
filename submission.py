@@ -4,6 +4,7 @@ import json
 import re
 import subprocess
 import tempfile
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from kaggle_sources import COMPETITION, call
 
 OFFICIAL_PUZZLES_SHA256 = "b0c70d849eca078a0e1cf9a4f7b47fd40b7435663f6f84de6725f84724500428"
 HISTORY_LIMIT = 200
+DAILY_SUBMISSIONS = 5
 
 
 def save_journal(path, attempts):
@@ -28,6 +30,27 @@ def save_journal(path, attempts):
 
 def status_of(row):
     return str(row.get("status", "")).rsplit(".", 1)[-1].lower()
+
+
+def utc_day():
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def submission_day(row):
+    raw = str(row.get("date") or row.get("dateSubmitted") or "")
+    day = raw[:10]
+    if len(day) == 10 and day[4] == "-" and day[7] == "-":
+        return day
+    return None
+
+
+def automatic_submissions_today(history, day):
+    return sum(
+        str(row.get("description") or "").startswith("Santa independent ")
+        and status_of(row) != "error"
+        and submission_day(row) == day
+        for row in history
+    )
 
 
 def public_score(row):
@@ -86,6 +109,8 @@ def consider_submission(args, output, csv_path, report):
     result = {"score": score, "kaggle_best": best, "sha256": sha}
     if best is not None and score >= best:
         return {**result, "status": "skipped", "reason": "score did not improve"}
+    if automatic_submissions_today(history, utc_day()) >= DAILY_SUBMISSIONS:
+        return {**result, "status": "skipped", "reason": "daily submission limit reached"}
 
     quota = json.loads(call(args, "competitions", "submission-limits", COMPETITION, "--json", "-q"))
     remaining = quota.get("numAllowedNow", quota.get("num_allowed_now"))
