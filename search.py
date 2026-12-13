@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import random
-import resource
 import shlex
 import subprocess
 import tempfile
@@ -13,6 +12,11 @@ from pathlib import Path
 
 import elf
 from generative.wang.replay_search import encode
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 MODES = ("incremental", "anneal_seeded")
 SEEDS = (737049, 737050, 737051)
@@ -143,7 +147,7 @@ def compare(args, puzzles, best, alternatives, recent, merged, hansen):
                 arm = arms[mode]
                 for seed in SEEDS:
                     arm["trials"] += 1
-                    start = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    start = resource.getrusage(resource.RUSAGE_CHILDREN) if resource else None
                     try:
                         tape = search_one(binaries[mode], puzzles[key], mode, parents, seed, args.seconds)
                         if len(tape) < len(earned):
@@ -153,8 +157,9 @@ def compare(args, puzzles, best, alternatives, recent, merged, hansen):
                     except (OSError, ValueError, subprocess.SubprocessError) as error:
                         arm["errors"].append([key, seed, str(error)])
                     finally:
-                        end = resource.getrusage(resource.RUSAGE_CHILDREN)
-                        arm["cpu_seconds"] += end.ru_utime + end.ru_stime - start.ru_utime - start.ru_stime
+                        if start is not None:
+                            end = resource.getrusage(resource.RUSAGE_CHILDREN)
+                            arm["cpu_seconds"] += end.ru_utime + end.ru_stime - start.ru_utime - start.ru_stime
                 rows[key][mode] = {"steps": len(earned), "parent_sha256": hashes}
                 if len(earned) < len(changes.get(key, (base,))[0]):
                     changes[key] = (earned, {"source": f"Wang {mode}", "binary_sha256": binary_hashes[mode],
