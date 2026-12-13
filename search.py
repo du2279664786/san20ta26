@@ -48,20 +48,39 @@ def build(hansen, destination):
     return binaries
 
 
-def cohort(args, puzzles, alternatives, recent, merged):
+def held_out(args):
     excluded = set()
-    if args.holdout:
-        reports = sorted((args.out / args.track).glob("run-*/report.json"),
-                         key=lambda p: p.stat().st_mtime_ns, reverse=True)
-        for path in reports:
-            previous = json.loads(path.read_text())["experiment"].get("cohorts", {})
-            if previous:
-                excluded.update(key for group in previous.values() for key in group)
-                break
-        if not excluded:
-            raise ValueError("--holdout needs an earlier experiment.")
-    tight = {key for key, count in merged.items()
-             if count == len(set(puzzles[key].targets) - set(puzzles[key].seeds))}
+    if not args.holdout:
+        return excluded
+    reports = sorted((args.out / args.track).glob("run-*/report.json"),
+                     key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    for path in reports:
+        previous = json.loads(path.read_text())["experiment"].get("cohorts", {})
+        if previous:
+            excluded.update(key for group in previous.values() for key in group)
+            break
+    if not excluded:
+        raise ValueError("--holdout needs an earlier experiment.")
+    return excluded
+
+
+def lower_bound(puzzle):
+    return len(set(puzzle.targets) - set(puzzle.seeds))
+
+
+def slack_cohort(args, puzzles, merged):
+    """Search the puzzles farthest above the one-new-value-per-instruction bound."""
+    excluded = held_out(args)
+    tight = {key for key, count in merged.items() if count == lower_bound(puzzles[key])}
+    ranked = sorted(set(merged) - excluded - tight,
+                    key=lambda key: (-(merged[key] - lower_bound(puzzles[key])), key))
+    limit = 40 if args.limit is None else args.limit
+    return {"slack": ranked[:limit]}, len(tight)
+
+
+def cohort(args, puzzles, alternatives, recent, merged):
+    excluded = held_out(args)
+    tight = {key for key, count in merged.items() if count == lower_bound(puzzles[key])}
     remaining = set(merged) - excluded - tight
     rng = random.Random(SEEDS[0])
 
@@ -100,7 +119,10 @@ def compare(args, puzzles, best, alternatives, recent, merged, hansen):
     if not args.experiment:
         return {}, {}
     try:
-        groups, tight_count = cohort(args, puzzles, alternatives, recent, merged)
+        if args.cohort == "slack":
+            groups, tight_count = slack_cohort(args, puzzles, merged)
+        else:
+            groups, tight_count = cohort(args, puzzles, alternatives, recent, merged)
         binaries = build(hansen, args.out / "bin")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return {"error": str(error)}, {}
