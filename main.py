@@ -248,7 +248,7 @@ def run(args, output, puzzles):
                                                     "merge_gain", "search_gain", "sha256")}, ensure_ascii=False))
     print(latest / "submission.csv")
     print(latest / "report.json")
-    partial = any(entry.get("error") for entry in sync_report) or experiment.get("error") or notes["file_errors"]
+    partial = any(entry.get("error") for entry in sync_report) or notes["file_errors"]
     if args.submit or args.check_submit:
         decision = ({"status": "skipped", "reason": "local run had errors"} if partial else
                     consider_submission(args, output, csv_path, report))
@@ -278,6 +278,10 @@ def main():
     parser.add_argument("--experiment", action="store_true", help="Run the Wang comparison.")
     parser.add_argument("--cohort", choices=("sample", "slack"), default="sample")
     parser.add_argument("--limit", type=int, default=None, help="Slack cohort size. Default 40.")
+    parser.add_argument("--offset", type=int, default=0,
+                        help="Rotate the slack window by this many ranked puzzles.")
+    parser.add_argument("--reference", type=Path, default=None,
+                        help="Use this CSV's program lengths to rank slack. Its programs are not copied.")
     parser.add_argument("--holdout", action="store_true", help="Exclude the last experiment's topic IDs.")
     parser.add_argument("--seconds", type=int, default=30, help="Time limit per solver invocation.")
     parser.add_argument("--kaggle", default=os.environ.get("SANTA_KAGGLE", "kaggle"))
@@ -294,16 +298,24 @@ def main():
             or (args.limit is not None and args.limit < 1)
             or (args.discover_recent is not None and args.discover_recent < 0)
             or (args.discover_score is not None and args.discover_score < 0)
+            or args.offset < 0
             or (args.holdout and not args.experiment)
             or (args.cohort == "slack" and not args.experiment)):
         parser.error("Invalid experiment or discovery options.")
     if any(not path.exists() for path in args.candidate):
         parser.error("Each --candidate path must exist.")
+    if args.reference is not None and not args.reference.is_file():
+        parser.error("--reference must be an existing CSV file.")
     if not args.puzzles.exists() and (args.sync or args.bootstrap or args.profile != "quick" or args.hansen_only):
         from kaggle_sources import competition_data
 
         competition_data(args)
     puzzles = {p.id: p for p in elf.read_puzzles(args.puzzles)}
+    args.reference_lengths = {}
+    if args.reference is not None:
+        reference_programs = elf.read_submission(args.reference)
+        elf.score(list(puzzles.values()), reference_programs)
+        args.reference_lengths = {key: len(program) for key, program in reference_programs.items()}
     if set(puzzles) != {f"scored_{i:04d}" for i in range(1, 1001)}:
         raise ValueError("Expected 1,000 unique official scored IDs.")
     if (args.submit or args.check_submit) and elf.sha256(args.puzzles) != OFFICIAL_PUZZLES_SHA256:
