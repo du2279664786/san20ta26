@@ -161,6 +161,17 @@ def improve_with_hansen(args, latest):
     run_hansen(args, args.baseline.exists() and args.profile != "quick")
 
 
+def publish_latest(pointer, stage, latest):
+    """Point latest at stage. Windows cannot replace an existing directory link."""
+    pointer.symlink_to(stage.name, target_is_directory=True)
+    if os.name == "nt" and (latest.is_symlink() or latest.exists()):
+        if latest.is_symlink():
+            latest.unlink()
+        else:
+            shutil.rmtree(latest)
+    pointer.replace(latest)
+
+
 def run(args, output, puzzles):
     latest = output / "latest"
     puzzle_hash = elf.sha256(args.puzzles)
@@ -237,12 +248,15 @@ def run(args, output, puzzles):
         report["sha256"] = elf.sha256(csv_path)
         (stage / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         (stage / "alternatives.json").write_text(json.dumps(alternatives, ensure_ascii=False) + "\n")
-        pointer.symlink_to(stage.name, target_is_directory=True)
-        pointer.replace(latest)
+        publish_latest(pointer, stage, latest)
     except BaseException:
         pointer.unlink(missing_ok=True)
-        if latest.resolve() != stage.resolve():
-            shutil.rmtree(stage)
+        try:
+            published = latest.resolve() == stage.resolve()
+        except OSError:
+            published = False
+        if not published:
+            shutil.rmtree(stage, ignore_errors=True)
         raise
     print(json.dumps({key: report[key] for key in ("track", "puzzles", "before", "merged", "final",
                                                     "merge_gain", "search_gain", "sha256")}, ensure_ascii=False))
