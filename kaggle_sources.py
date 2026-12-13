@@ -54,9 +54,16 @@ def read_json(args, *command):
 
 
 def discover(args, sources, report):
-    limit = min(args.discover, 100)
+    def bounded(value):
+        return min(max(value, 0), 100)
+
+    dataset_limit = bounded(args.discover)
+    recent_limit = bounded(args.discover if args.discover_recent is None else args.discover_recent)
+    score_limit = bounded(args.discover if args.discover_score is None else args.discover_score)
     notebook_groups = []
-    for sort in ("dateRun", "scoreAscending"):
+    for sort, limit in (("dateRun", recent_limit), ("scoreAscending", score_limit)):
+        if limit <= 0:
+            continue
         try:
             rows = read_json(args, "kernels", "list", "--competition", COMPETITION,
                              "--sort-by", sort, "--page-size", str(limit))
@@ -70,7 +77,7 @@ def discover(args, sources, report):
                 sources["kernel", ref] = row.get("lastRunTime")
     try:
         rows = read_json(args, "datasets", "list", "-s", "santa 2026", "--sort-by", "updated")
-        for row in rows[:limit]:
+        for row in rows[:dataset_limit]:
             ref = row.get("ref", "")
             if REF.fullmatch(ref):
                 sources["dataset", ref] = row.get("lastUpdated")
@@ -81,7 +88,7 @@ def discover(args, sources, report):
 
     try:
         topics = read_json(args, "competitions", "topics", "list", COMPETITION, "--sort-by", "new")
-        for topic in topics[:min(limit, 5)]:
+        for topic in topics[:min(dataset_limit, 5)]:
             topic_id = str(topic["id"])
             result = read_json(args, "competitions", "topics", "show", COMPETITION, topic_id)
             sections = [result.get("topic", {}), *result.get("comments", [])]
