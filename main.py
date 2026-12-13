@@ -1,8 +1,8 @@
 """Validate, merge and optionally benchmark Santa 2026 programs."""
 
 import argparse
+import contextlib
 import csv
-import fcntl
 import hashlib
 import json
 import os
@@ -109,6 +109,58 @@ def lengths(pool):
     return {key: len(candidate[0]) for key, candidate in pool.items()}
 
 
+@contextlib.contextmanager
+def file_lock(path):
+    """Lock one track on both macOS and the Windows runner."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            if handle.seek(0, os.SEEK_END) == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
+def run_hansen(args, resume):
+    args.baseline.parent.mkdir(parents=True, exist_ok=True)
+    command = [sys.executable, "-B", str(HANSEN / "run.py"),
+               "--puzzles", str(args.puzzles.resolve()), "--output", str(args.baseline.resolve()),
+               "--profile", args.profile, "--jobs", str(args.jobs)]
+    if resume:
+        command.append("--resume")
+    subprocess.run(command, cwd=HANSEN, check=True)
+
+
+def improve_with_hansen(args, latest):
+    """Build or resume a Hansen profile. Quick keeps the current one-shot behavior."""
+    if args.profile == "quick" and not (args.bootstrap or args.hansen_only):
+        return
+    if args.profile == "quick" and args.baseline.exists() and not args.hansen_only:
+        return
+    if not args.baseline.exists() and latest.exists():
+        args.baseline.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(latest / "submission.csv", args.baseline)
+    if not args.baseline.exists() and not args.bootstrap:
+        raise ValueError("Hansen needs --bootstrap or an existing baseline.")
+    run_hansen(args, args.baseline.exists() and args.profile != "quick")
+
+
 def run(args, output, puzzles):
     latest = output / "latest"
     puzzle_hash = elf.sha256(args.puzzles)
@@ -132,11 +184,10 @@ def run(args, output, puzzles):
                 except (KeyError, ValueError, TypeError):
                     raise ValueError(f"Invalid saved alternative for {key}") from None
     prior = lengths(best)
-    if args.bootstrap and not args.baseline.exists():
-        args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.run([sys.executable, "-B", str(HANSEN / "run.py"),
-                        "--puzzles", str(args.puzzles.resolve()), "--output", str(args.baseline.resolve()),
-                        "--profile", "quick", "--jobs", "2"], cwd=HANSEN, check=True)
+    improve_with_hansen(args, latest)
+    if args.hansen_only:
+        print(json.dumps({"hansen": args.profile, "baseline": str(args.baseline.resolve())}, ensure_ascii=False))
+        return 0
     if args.baseline.is_file():
         baseline = elf.read_submission(args.baseline)
         elf.score(list(puzzles.values()), baseline)
@@ -186,7 +237,7 @@ def run(args, output, puzzles):
         report["sha256"] = elf.sha256(csv_path)
         (stage / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
         (stage / "alternatives.json").write_text(json.dumps(alternatives, ensure_ascii=False) + "\n")
-        pointer.symlink_to(stage.name)
+        pointer.symlink_to(stage.name, target_is_directory=True)
         pointer.replace(latest)
     except BaseException:
         pointer.unlink(missing_ok=True)
@@ -212,11 +263,21 @@ def main():
     parser.add_argument("--track", choices=("independent", "public"), default="independent")
     parser.add_argument("--out", type=Path, default=ROOT / "out")
     parser.add_argument("--cache", type=Path, default=ROOT / "downloads")
-    parser.add_argument("--bootstrap", action="store_true", help="Construct a baseline with Hansen quick.")
+    parser.add_argument("--bootstrap", action="store_true", help="Construct a baseline when none exists.")
+    parser.add_argument("--profile", choices=("quick", "standard", "deep"), default="quick")
+    parser.add_argument("--jobs", type=int, default=2, help="Worker count for a Hansen profile.")
+    parser.add_argument("--hansen-only", action="store_true",
+                        help="Run Hansen and exit before merging, so a time limit can still save a finished stage.")
     parser.add_argument("--candidate", type=Path, action="append", default=[], help="Trusted CSV or a directory of CSVs.")
     parser.add_argument("--sync", action="store_true", help="Download fixed Kaggle sources to the public track.")
     parser.add_argument("--discover", type=int, default=0, metavar="N", help="Also inspect new Kaggle sources.")
+    parser.add_argument("--discover-recent", type=int, default=None, metavar="N",
+                        help="Notebooks sorted by last run. Defaults to --discover.")
+    parser.add_argument("--discover-score", type=int, default=None, metavar="N",
+                        help="Notebooks sorted by ascending score. Defaults to --discover.")
     parser.add_argument("--experiment", action="store_true", help="Run the Wang comparison.")
+    parser.add_argument("--cohort", choices=("sample", "slack"), default="sample")
+    parser.add_argument("--limit", type=int, default=None, help="Slack cohort size. Default 40.")
     parser.add_argument("--holdout", action="store_true", help="Exclude the last experiment's topic IDs.")
     parser.add_argument("--seconds", type=int, default=30, help="Time limit per solver invocation.")
     parser.add_argument("--kaggle", default=os.environ.get("SANTA_KAGGLE", "kaggle"))
@@ -226,13 +287,19 @@ def main():
     args = parser.parse_args()
     if (args.submit or args.check_submit) and args.track != "independent":
         parser.error("Kaggle upload and preview are available on the independent track only.")
-    if args.sync and args.track != "public" or args.discover and not args.sync:
+    discovering = args.discover or args.discover_recent or args.discover_score
+    if args.sync and args.track != "public" or discovering and not args.sync:
         parser.error("Use --track public --sync for Kaggle collection.")
-    if args.seconds < 1 or args.discover < 0 or (args.holdout and not args.experiment):
+    if (args.seconds < 1 or args.discover < 0 or args.jobs < 1
+            or (args.limit is not None and args.limit < 1)
+            or (args.discover_recent is not None and args.discover_recent < 0)
+            or (args.discover_score is not None and args.discover_score < 0)
+            or (args.holdout and not args.experiment)
+            or (args.cohort == "slack" and not args.experiment)):
         parser.error("Invalid experiment or discovery options.")
     if any(not path.exists() for path in args.candidate):
         parser.error("Each --candidate path must exist.")
-    if args.sync and not args.puzzles.exists():
+    if not args.puzzles.exists() and (args.sync or args.bootstrap or args.profile != "quick" or args.hansen_only):
         from kaggle_sources import competition_data
 
         competition_data(args)
@@ -243,8 +310,7 @@ def main():
         raise ValueError("Kaggle upload and preview require the official scored puzzles.csv.")
     output = args.out / args.track
     output.mkdir(parents=True, exist_ok=True)
-    with (output / ".lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with file_lock(output / ".lock"):
         return run(args, output, puzzles)
 
 
