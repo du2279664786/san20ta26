@@ -1,0 +1,255 @@
+"""Validate, merge and optionally benchmark Santa 2026 programs."""
+
+import argparse
+import csv
+import fcntl
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import Counter
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+TOOLS = Path(os.environ.get("SANTA_TOOLS_DIR", ROOT.parent / "tools")).resolve()
+HANSEN = TOOLS / "Santa_2026"
+sys.path[:0] = [str(HANSEN), str(TOOLS / "santa-2026-codex-pipeline")]
+
+import elf
+import machine
+from kaggle_sources import sync
+from search import compare
+from submission import OFFICIAL_PUZZLES_SHA256, consider_submission
+
+CODE_HASHES = {path.name: elf.sha256(path) for path in (
+    Path(__file__), ROOT / "kaggle_sources.py", ROOT / "search.py", ROOT / "submission.py",
+    Path(elf.__file__), Path(machine.__file__),
+)}
+
+
+def digest(program):
+    return hashlib.sha256(json.dumps(program, separators=(",", ":")).encode()).hexdigest()
+
+
+def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None):
+    """Read a full file or patch, retaining valid rows even if some fail."""
+    reader = None
+    try:
+        file_hash = elf.sha256(source)
+        if file_hash in notes["files"]:
+            return
+        with source.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            fields = reader.fieldnames or []
+            if not {"id", "program"}.issubset(fields):
+                return
+            notes["files"][file_hash] = label
+            for row in reader:
+                key = row.get("id")
+                try:
+                    raw = row.get("program")
+                    if key not in puzzles or raw is None or None in row or len(raw.encode()) > elf.MAX_BYTES:
+                        raise ValueError("unknown puzzle or malformed row")
+                    program = json.loads(raw)
+                    if (type(program) is not list or len(program) > elf.MAX_STEPS
+                            or any(type(op) is not list or len(op) != 4
+                                   or type(op[0]) is not str or op[0] not in elf.OPERATORS
+                                   for op in program)):
+                        raise ValueError("invalid instruction list")
+                    program = tuple(map(tuple, program))
+                    elf.check(puzzles[key], program)
+                except (ValueError, RecursionError) as error:
+                    notes["rejected"] += 1
+                    if len(notes["examples"]) < 20:
+                        notes["examples"].append([label, reader.line_num, key, str(error)])
+                    continue
+                if public_lengths is not None:
+                    public_lengths[key] = min(len(program), public_lengths.get(key, len(program)))
+                offer(key, program, {"source": label, "file_sha256": file_hash}, puzzles, best, alternatives)
+    except (csv.Error, UnicodeError, OSError) as error:
+        notes["file_errors"].append([label, reader.line_num if reader else 0, str(error)])
+
+
+def offer(key, program, origin, puzzles, best, alternatives):
+    previous = best.get(key)
+    if previous is None:
+        best[key] = (program, origin)
+        return
+    if previous[0] == program:
+        return
+    if len(program) < len(previous[0]):
+        best[key] = (program, origin)
+        program, origin = previous
+    winner = best[key][0]
+    if len(program) > len(winner) + 5:
+        alternatives.pop(key, None)
+        return
+    puzzle = puzzles[key]
+    targets = set(puzzle.targets)
+    shortlist = sorted([*alternatives.get(key, []), (program, origin)], key=lambda item: len(item[0]))
+    seen = {frozenset(s.output for s in elf.replay(puzzle, winner) if s.output not in targets)}
+    selected = []
+    for candidate, provenance in shortlist:
+        if len(candidate) > len(winner) + 5:
+            continue
+        signature = frozenset(s.output for s in elf.replay(puzzle, candidate) if s.output not in targets)
+        if not signature or any(len(signature & old) >= 0.95 * max(len(signature), len(old)) for old in seen):
+            continue
+        seen.add(signature)
+        selected.append((candidate, provenance))
+        if len(selected) == 3:
+            break
+    alternatives[key] = selected
+
+
+def lengths(pool):
+    return {key: len(candidate[0]) for key, candidate in pool.items()}
+
+
+def run(args, output, puzzles):
+    latest = output / "latest"
+    puzzle_hash = elf.sha256(args.puzzles)
+    best, alternatives = {}, {}
+    recent = set()
+    notes = {"files": {}, "rejected": 0, "examples": [], "file_errors": []}
+    if latest.exists():
+        state = json.loads((latest / "report.json").read_text())
+        if state["puzzles_sha256"] != puzzle_hash or state["sha256"] != elf.sha256(latest / "submission.csv"):
+            raise ValueError("Previous result does not match this input. Use a different --out directory.")
+        verified = elf.read_submission(latest / "submission.csv")
+        elf.score(list(puzzles.values()), verified)
+        best = {key: (program, state["origins"][key]) for key, program in verified.items()}
+        recent = set(state.get("recent_merge_ids", []))
+        for key, variants in json.loads((latest / "alternatives.json").read_text()).items():
+            for program, origin in variants:
+                try:
+                    program = tuple(tuple(op) for op in program)
+                    elf.check(puzzles[key], program)
+                    offer(key, program, origin, puzzles, best, alternatives)
+                except (KeyError, ValueError, TypeError):
+                    raise ValueError(f"Invalid saved alternative for {key}") from None
+    prior = lengths(best)
+    if args.bootstrap and not args.baseline.exists():
+        args.baseline.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run([sys.executable, "-B", str(HANSEN / "run.py"),
+                        "--puzzles", str(args.puzzles.resolve()), "--output", str(args.baseline.resolve()),
+                        "--profile", "quick", "--jobs", "2"], cwd=HANSEN, check=True)
+    if args.baseline.is_file():
+        baseline = elf.read_submission(args.baseline)
+        elf.score(list(puzzles.values()), baseline)
+        source = {"source": str(args.baseline), "file_sha256": elf.sha256(args.baseline)}
+        for key, program in baseline.items():
+            offer(key, program, source, puzzles, best, alternatives)
+    before = prior or lengths(best)
+    remote, sync_report = sync(args) if args.sync else ([], [])
+    local = [(path, str(path)) for source in args.candidate
+             for path in ([source] if source.is_file() else sorted(source.rglob("*.csv")))]
+    public_lengths = {} if args.track == "public" else None
+    for path, label in [*local, *remote]:
+        merge(path, label, puzzles, best, alternatives, notes, public_lengths)
+    if missing := puzzles.keys() - best.keys():
+        raise ValueError(f"{len(missing)} puzzles without a valid program. Supply --baseline or --bootstrap. "
+                         f"Source errors: {sync_report}")
+    merged = lengths(best)
+    recent = {key for key in merged if key in before and merged[key] < before[key]} or recent
+    experiment, wins = compare(args, puzzles, best, alternatives, recent, merged, HANSEN)
+    for key, (program, origin) in wins.items():
+        offer(key, program, origin, puzzles, best, alternatives)
+    final = lengths(best)
+    total_before = sum(before.values()) if len(before) == len(puzzles) else None
+    report = {
+        "track": args.track, "puzzles": len(puzzles), "puzzles_sha256": puzzle_hash,
+        "code_sha256": CODE_HASHES,
+        "before": total_before, "merged": sum(merged.values()), "final": sum(final.values()),
+        "merge_gain": None if total_before is None else total_before - sum(merged.values()),
+        "search_gain": sum(merged.values()) - sum(final.values()), "experiment": experiment,
+        "recent_merge_ids": sorted(recent),
+        "public_input_puzzles": len(public_lengths) if public_lengths is not None else None,
+        "public_input_score": sum(public_lengths.values())
+        if public_lengths is not None and len(public_lengths) == len(puzzles) else None,
+        "sync": sync_report, "inputs": notes,
+        "changes": [{"id": key, "before": before.get(key), "after_merge": merged[key],
+                     "after_search": final[key], "source": best[key][1]}
+                    for key in puzzles if before.get(key) != final[key]],
+        "origins": {key: value[1] for key, value in best.items()},
+    }
+    stage = Path(tempfile.mkdtemp(prefix="run-", dir=output))
+    pointer = stage.with_suffix(".link")
+    try:
+        csv_path = stage / "submission.csv"
+        score = elf.write_submission(csv_path, list(puzzles.values()), {key: value[0] for key, value in best.items()})
+        if score != report["final"] or machine.score(machine.load_puzzles(args.puzzles), machine.load_programs(csv_path)) != score:
+            raise ValueError("Independent verification disagrees")
+        report["sha256"] = elf.sha256(csv_path)
+        (stage / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n")
+        (stage / "alternatives.json").write_text(json.dumps(alternatives, ensure_ascii=False) + "\n")
+        pointer.symlink_to(stage.name)
+        pointer.replace(latest)
+    except BaseException:
+        pointer.unlink(missing_ok=True)
+        if latest.resolve() != stage.resolve():
+            shutil.rmtree(stage)
+        raise
+    print(json.dumps({key: report[key] for key in ("track", "puzzles", "before", "merged", "final",
+                                                    "merge_gain", "search_gain", "sha256")}, ensure_ascii=False))
+    print(latest / "submission.csv")
+    print(latest / "report.json")
+    partial = any(entry.get("error") for entry in sync_report) or experiment.get("error") or notes["file_errors"]
+    if args.submit or args.check_submit:
+        decision = ({"status": "skipped", "reason": "local run had errors"} if partial else
+                    consider_submission(args, output, csv_path, report))
+        print(json.dumps({"kaggle_submission": decision}, ensure_ascii=False))
+    return 2 if partial else 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--puzzles", type=Path, default=ROOT / "data/puzzles.csv")
+    parser.add_argument("--baseline", type=Path, default=ROOT / "data/independent.csv")
+    parser.add_argument("--track", choices=("independent", "public"), default="independent")
+    parser.add_argument("--out", type=Path, default=ROOT / "out")
+    parser.add_argument("--cache", type=Path, default=ROOT / "downloads")
+    parser.add_argument("--bootstrap", action="store_true", help="Construct a baseline with Hansen quick.")
+    parser.add_argument("--candidate", type=Path, action="append", default=[], help="Trusted CSV or a directory of CSVs.")
+    parser.add_argument("--sync", action="store_true", help="Download fixed Kaggle sources to the public track.")
+    parser.add_argument("--discover", type=int, default=0, metavar="N", help="Also inspect new Kaggle sources.")
+    parser.add_argument("--experiment", action="store_true", help="Run the Wang comparison.")
+    parser.add_argument("--holdout", action="store_true", help="Exclude the last experiment's topic IDs.")
+    parser.add_argument("--seconds", type=int, default=30, help="Time limit per solver invocation.")
+    parser.add_argument("--kaggle", default=os.environ.get("SANTA_KAGGLE", "kaggle"))
+    submission = parser.add_mutually_exclusive_group()
+    submission.add_argument("--check-submit", action="store_true", help="Check upload eligibility without submitting.")
+    submission.add_argument("--submit", action="store_true", help="Submit your verified independent result if it improves.")
+    args = parser.parse_args()
+    if (args.submit or args.check_submit) and args.track != "independent":
+        parser.error("Kaggle upload and preview are available on the independent track only.")
+    if args.sync and args.track != "public" or args.discover and not args.sync:
+        parser.error("Use --track public --sync for Kaggle collection.")
+    if args.seconds < 1 or args.discover < 0 or (args.holdout and not args.experiment):
+        parser.error("Invalid experiment or discovery options.")
+    if any(not path.exists() for path in args.candidate):
+        parser.error("Each --candidate path must exist.")
+    if args.sync and not args.puzzles.exists():
+        from kaggle_sources import competition_data
+
+        competition_data(args)
+    puzzles = {p.id: p for p in elf.read_puzzles(args.puzzles)}
+    if set(puzzles) != {f"scored_{i:04d}" for i in range(1, 1001)}:
+        raise ValueError("Expected 1,000 unique official scored IDs.")
+    if (args.submit or args.check_submit) and elf.sha256(args.puzzles) != OFFICIAL_PUZZLES_SHA256:
+        raise ValueError("Kaggle upload and preview require the official scored puzzles.csv.")
+    output = args.out / args.track
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return run(args, output, puzzles)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(str(error))

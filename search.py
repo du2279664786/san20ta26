@@ -1,0 +1,158 @@
+"""Run Hansen's two Wang search variants against the same frozen inputs."""
+
+import hashlib
+import json
+import os
+import random
+import resource
+import shlex
+import subprocess
+import tempfile
+from collections import defaultdict
+from pathlib import Path
+
+import elf
+from generative.wang.replay_search import encode
+
+MODES = ("incremental", "anneal_seeded")
+SEEDS = (737049, 737050, 737051)
+ROUNDS = 350
+
+
+def build(hansen, destination):
+    source = hansen / "generative/wang"
+    command = shlex.split(os.environ.get("CXX", "c++"))
+    if not command:
+        raise ValueError("CXX must name a C++20 compiler.")
+    compiler = subprocess.run([*command, "--version"], check=True, capture_output=True, text=True, timeout=15)
+    key = hashlib.sha256(compiler.stdout.encode())
+    key.update("\0".join(command).encode())
+    for file in sorted(source.iterdir()):
+        if file.suffix in {".cpp", ".inc"}:
+            key.update(file.name.encode())
+            key.update(file.read_bytes())
+    build_dir = destination / key.hexdigest()[:16]
+    build_dir.mkdir(parents=True, exist_ok=True)
+    binaries = {}
+    for mode in MODES:
+        binary = build_dir / mode
+        if not binary.is_file():
+            with tempfile.TemporaryDirectory(dir=build_dir) as temp:
+                compiled = Path(temp) / mode
+                result = subprocess.run([*command, "-std=c++20", "-O3", str(source / (mode + ".cpp")),
+                                         "-o", str(compiled)], capture_output=True, text=True, timeout=180)
+                if result.returncode:
+                    raise ValueError(f"{mode} build failed: {result.stderr.strip()[-600:]}")
+                compiled.replace(binary)
+        binaries[mode] = binary
+    return binaries
+
+
+def cohort(args, puzzles, alternatives, recent, merged):
+    excluded = set()
+    if args.holdout:
+        reports = sorted((args.out / args.track).glob("run-*/report.json"),
+                         key=lambda p: p.stat().st_mtime_ns, reverse=True)
+        for path in reports:
+            previous = json.loads(path.read_text())["experiment"].get("cohorts", {})
+            if previous:
+                excluded.update(key for group in previous.values() for key in group)
+                break
+        if not excluded:
+            raise ValueError("--holdout needs an earlier experiment.")
+    tight = {key for key, count in merged.items()
+             if count == len(set(puzzles[key].targets) - set(puzzles[key].seeds))}
+    remaining = set(merged) - excluded - tight
+    rng = random.Random(SEEDS[0])
+
+    def select(keys):
+        values = sorted(remaining.intersection(keys))
+        picked = rng.sample(values, min(10, len(values)))
+        remaining.difference_update(picked)
+        return picked
+
+    result = {
+        "recent": select(recent),
+        "diverse": select(key for key, variants in alternatives.items()
+                          if any(len(program) == merged[key] for program, _ in variants)),
+        "random": select(remaining),
+    }
+    deficit = 30 - sum(map(len, result.values()))
+    result["random"] += rng.sample(sorted(remaining), min(deficit, len(remaining)))
+    return result, len(tight)
+
+
+def search_one(exe, puzzle, mode, parents, seed, seconds):
+    result = subprocess.run([str(exe.resolve())], input=encode(puzzle, mode, ROUNDS, seed, parents),
+                            text=True, capture_output=True, timeout=seconds, check=True)
+    words = result.stdout.split()
+    if not words or not words[0].isdigit() or int(words[0]) * 4 + 1 != len(words):
+        raise ValueError("Bad solver output")
+    tape = tuple((words[i], *(int(value) for value in words[i+1:i+4]))
+                 for i in range(1, len(words), 4))
+    elf.check(puzzle, tape)
+    if len(tape) > len(parents[0]):
+        raise ValueError("Solver returned a longer program")
+    return tape
+
+
+def compare(args, puzzles, best, alternatives, recent, merged, hansen):
+    if not args.experiment:
+        return {}, {}
+    try:
+        groups, tight_count = cohort(args, puzzles, alternatives, recent, merged)
+        binaries = build(hansen, args.out / "bin")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        return {"error": str(error)}, {}
+    binary_hashes = {mode: elf.sha256(path) for mode, path in binaries.items()}
+    arms = {mode: {"trials": 0, "cpu_seconds": 0.0, "timeouts": 0, "errors": []} for mode in MODES}
+    rows = defaultdict(dict)
+    changes = {}
+    for keys in groups.values():
+        for key in keys:
+            base, origin = best[key]
+            for mode in MODES:
+                parents = [base]
+                if mode == "anneal_seeded":
+                    parents.extend(program for program, _ in alternatives.get(key, []))
+                hashes = [hashlib.sha256(json.dumps(program, separators=(",", ":")).encode()).hexdigest()
+                          for program in parents]
+                earned = base
+                arm = arms[mode]
+                for seed in SEEDS:
+                    arm["trials"] += 1
+                    start = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    try:
+                        tape = search_one(binaries[mode], puzzles[key], mode, parents, seed, args.seconds)
+                        if len(tape) < len(earned):
+                            earned, winning_seed = tape, seed
+                    except subprocess.TimeoutExpired:
+                        arm["timeouts"] += 1
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        arm["errors"].append([key, seed, str(error)])
+                    finally:
+                        end = resource.getrusage(resource.RUSAGE_CHILDREN)
+                        arm["cpu_seconds"] += end.ru_utime + end.ru_stime - start.ru_utime - start.ru_stime
+                rows[key][mode] = {"steps": len(earned), "parent_sha256": hashes}
+                if len(earned) < len(changes.get(key, (base,))[0]):
+                    changes[key] = (earned, {"source": f"Wang {mode}", "binary_sha256": binary_hashes[mode],
+                                            "seed": winning_seed, "parent_sha256": hashes,
+                                            "parent_sources": [origin] + (
+                                                [provenance for _, provenance in alternatives.get(key, [])]
+                                                if mode == "anneal_seeded" else [])})
+            if len(rows) % 5 == 0:
+                print(f"Search: {len(rows)} puzzles compared", flush=True)
+    for mode, arm in arms.items():
+        arm["saved"] = sum(merged[key] - trials[mode]["steps"] for key, trials in rows.items())
+        arm["improved"] = sum(merged[key] > trials[mode]["steps"] for key, trials in rows.items())
+        other = next(other for other in MODES if other != mode)
+        arm["unique_saved"] = sum(max(0, trials[other]["steps"] - trials[mode]["steps"]) for trials in rows.values())
+        seconds = arm["cpu_seconds"]
+        arm["saved_per_core_hour"] = round(arm["saved"] * 3600 / seconds, 2) if seconds else None
+        arm["cpu_seconds"] = round(seconds, 3)
+    report = {"cohorts": groups, "at_simple_lower_bound": tight_count, "seeds": SEEDS,
+              "rounds": ROUNDS, "timeout_seconds": args.seconds,
+              "binary_sha256": binary_hashes, "arms": arms, "rows": rows}
+    if any(arm["errors"] for arm in arms.values()):
+        report["error"] = "Some solver trials failed. See arms for details."
+    return report, changes

@@ -1,0 +1,209 @@
+"""Read public Kaggle outputs as data and cache successful downloads."""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+COMPETITION = "santa-2026"
+TOOLS = Path(os.environ.get("SANTA_TOOLS_DIR", ROOT.parent / "tools")).resolve()
+FIXED = TOOLS / "kaggle-competitions/santa-2026/requests/public_sources.txt"
+MAX_CSV_SIZE = 32 * 1024 * 1024
+REF = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+")
+
+
+class NoCSVOutputs(ValueError):
+    pass
+
+
+def call(args, *command):
+    result = subprocess.run([args.kaggle, *command], check=False, text=True,
+                            capture_output=True, timeout=120)
+    if result.returncode:
+        error = (result.stderr or result.stdout).strip().splitlines()
+        last = error[-1] if error else f"Kaggle exited {result.returncode}"
+        message = next((line for line in error if "429" in line or "Client Error" in line), last)
+        raise ValueError(message[:350])
+    return result.stdout
+
+
+def competition_data(args):
+    args.puzzles.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=args.puzzles.parent) as directory:
+        stage = Path(directory)
+        try:
+            call(args, "competitions", "download", COMPETITION, "-p", directory)
+            with zipfile.ZipFile(stage / (COMPETITION + ".zip")) as archive:
+                files = [(stage / "puzzles.csv", args.puzzles),
+                         (stage / "sample_submission.csv", args.puzzles.with_name("sample_submission.csv"))]
+                for temporary, _ in files:
+                    temporary.write_bytes(archive.read(temporary.name))
+            for temporary, target in files:
+                temporary.replace(target)
+        except (OSError, ValueError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+            raise ValueError(f"Official data download failed. Place puzzles.csv at {args.puzzles}. {error}") from error
+
+
+def read_json(args, *command):
+    return json.JSONDecoder().raw_decode(call(args, *command, "--format", "json").lstrip())[0]
+
+
+def discover(args, sources, report):
+    limit = min(args.discover, 100)
+    notebook_groups = []
+    for sort in ("dateRun", "scoreAscending"):
+        try:
+            rows = read_json(args, "kernels", "list", "--competition", COMPETITION,
+                             "--sort-by", sort, "--page-size", str(limit))
+            notebook_groups.append(rows[:limit])
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            report.append({"source": f"discover kernels {sort}", "error": str(error)})
+    for group in notebook_groups:
+        for row in group:
+            ref = row.get("ref", "")
+            if REF.fullmatch(ref):
+                sources["kernel", ref] = row.get("lastRunTime")
+    try:
+        rows = read_json(args, "datasets", "list", "-s", "santa 2026", "--sort-by", "updated")
+        for row in rows[:limit]:
+            ref = row.get("ref", "")
+            if REF.fullmatch(ref):
+                sources["dataset", ref] = row.get("lastUpdated")
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        report.append({"source": "discover datasets", "error": str(error)})
+    from discover_santa_discussion import candidate_links
+    from urllib.parse import urlsplit
+
+    try:
+        topics = read_json(args, "competitions", "topics", "list", COMPETITION, "--sort-by", "new")
+        for topic in topics[:min(limit, 5)]:
+            topic_id = str(topic["id"])
+            result = read_json(args, "competitions", "topics", "show", COMPETITION, topic_id)
+            sections = [result.get("topic", {}), *result.get("comments", [])]
+            for section in sections:
+                for link, kind in candidate_links(section.get("content") or ""):
+                    if kind in {"dataset", "notebook"}:
+                        ref = "/".join(urlsplit(link).path.split("/")[2:4])
+                        if REF.fullmatch(ref):
+                            sources.setdefault(("kernel" if kind == "notebook" else kind, ref), None)
+                    elif kind in {"github", "csv"}:
+                        entry = {"source": link, "topic": topic_id, "status": "review"}
+                        if entry not in report:
+                            report.append(entry)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        report.append({"source": "discover discussion", "error": str(error)})
+
+
+def archive_csvs(stage):
+    for index, package in enumerate(sorted(stage.rglob("*.zip"))):
+        with zipfile.ZipFile(package) as archive, tempfile.TemporaryDirectory(dir=stage) as members:
+            extracted = Path(members)
+            archived = []
+            remaining = MAX_CSV_SIZE * 4
+            for position, entry in enumerate(archive.infolist()):
+                if (not entry.filename.lower().endswith(".csv") or entry.is_dir()
+                        or entry.file_size > min(remaining, MAX_CSV_SIZE)):
+                    continue
+                # Use generated paths on disk, and retain the original member name for provenance.
+                dest = extracted / f"{position}.csv"
+                with archive.open(entry) as source, dest.open("wb") as output:
+                    shutil.copyfileobj(source, output)
+                archived.append((dest, entry.filename))
+                remaining -= entry.file_size
+            folder = stage / f"zip-members-{index}"
+            folder.mkdir()
+            for dest, name in archived:
+                path = folder / dest.name
+                dest.replace(path)
+                yield path, f"{package.name}/{name}"
+
+
+def collect_source(args, kind, ref, version, cache):
+    directory = cache / kind / Path(ref)
+    directory.mkdir(parents=True, exist_ok=True)
+    current = directory / "latest"
+    download_ref = ref
+    if kind == "dataset":
+        try:
+            output = call(args, "datasets", "status", ref, "--format", "json(current_version_number)")
+            metadata = json.loads(output)
+            number = metadata.get("currentVersionNumber", metadata.get("current_version_number"))
+            if str(number).isdigit() and int(number) > 0:
+                version = str(number)
+                download_ref = f"{ref}/{version}"
+        except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+            if isinstance(error, FileNotFoundError) or "429" in str(error):
+                raise
+    if current.exists() and version:
+        snapshot = current.resolve()
+        previous = json.loads((snapshot / "source.json").read_text())
+        if previous["version"] == version:
+            return snapshot, previous, "cached"
+    stage = Path(tempfile.mkdtemp(prefix="download-", dir=directory))
+    try:
+        licenses = []
+        if kind == "dataset":
+            call(args, "datasets", "download", download_ref, "-p", str(stage), "-q")
+            try:
+                call(args, "datasets", "metadata", ref, "-p", str(stage))
+                metadata = json.loads((stage / "dataset-metadata.json").read_text())
+                licenses = [x["name"] for x in metadata.get("info", metadata).get("licenses", [])
+                            if isinstance(x, dict) and x.get("name")]
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        else:
+            call(args, "kernels", "output", ref, "-p", str(stage), "-q")
+        files = {str(p.relative_to(stage)): str(p.relative_to(stage))
+                 for p in sorted(stage.rglob("*.csv")) if p.is_file() and p.stat().st_size <= MAX_CSV_SIZE}
+        files.update((str(p.relative_to(stage)), member) for p, member in archive_csvs(stage))
+        if not files:
+            raise NoCSVOutputs("no CSV outputs")
+        receipt = {"version": version, "owner": ref.split("/")[0], "licenses": licenses, "files": files}
+        (stage / "source.json").write_text(json.dumps(receipt))
+        pointer = directory / (stage.name + ".link")
+        pointer.symlink_to(stage.name)
+        pointer.replace(current)
+        return stage, receipt, "downloaded"
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
+
+
+def sync(args):
+    sources = {tuple(line.split()): None for line in FIXED.read_text().splitlines()
+               if line.strip() and not line.lstrip().startswith("#")}
+    candidates, report = [], []
+    if args.discover:
+        discover(args, sources, report)
+    cache = args.cache
+    blocked = False
+    for (kind, ref), version in sources.items():
+        source_id = f"{kind}:{ref}"
+        receipt_path = cache / kind / Path(ref) / "latest"
+        try:
+            if blocked:
+                raise ValueError("download skipped after rate limit or missing CLI")
+            path, receipt, status = collect_source(args, kind, ref, version, cache)
+            report.append({"source": source_id, "owner": receipt.get("owner"),
+                           "version": receipt["version"], "licenses": receipt.get("licenses", []), "status": status})
+        except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
+            entry = {"source": source_id, "used_cache": receipt_path.exists()}
+            if isinstance(error, NoCSVOutputs):
+                entry["status"] = "review"
+                entry["reason"] = str(error)
+            else:
+                entry["error"] = str(error)
+            report.append(entry)
+            blocked |= isinstance(error, FileNotFoundError) or "429" in str(error)
+            if not receipt_path.exists():
+                continue
+            path = receipt_path.resolve()
+            receipt = json.loads((path / "source.json").read_text())
+        label = source_id + (f"@{receipt['version']}" if receipt["version"] else "")
+        candidates.extend((path / name, f"{label}/{member}") for name, member in receipt["files"].items())
+    return candidates, report
