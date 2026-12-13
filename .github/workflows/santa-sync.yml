@@ -3,7 +3,7 @@ name: Santa 2026 public refresh
 on:
   workflow_dispatch:
   schedule:
-    - cron: '17 1 * * *'
+    - cron: '0 21 * * *'
 
 permissions:
   contents: read
@@ -17,7 +17,7 @@ jobs:
   refresh:
     if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_SCHEDULE_ENABLED == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     defaults:
       run:
         shell: bash
@@ -88,7 +88,7 @@ jobs:
             exit 1
           fi
           status=0
-          sh ./run.sh --track public --sync --discover 3 --baseline data/sample_submission.csv || status=$?
+          sh ./run.sh --track public --sync --discover 10 --discover-recent 20 --discover-score 20 --baseline data/sample_submission.csv || status=$?
           if [ "$status" -eq 2 ]; then
             echo '::warning::Some sources failed. The verified pool and diagnostics will be saved.'
           elif [ "$status" -ne 0 ]; then
