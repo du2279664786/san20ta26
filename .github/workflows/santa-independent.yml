@@ -3,7 +3,7 @@ name: Santa 2026 independent
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 10 * * *'
+    - cron: '17 10 * * *'
 
 permissions:
   contents: read
