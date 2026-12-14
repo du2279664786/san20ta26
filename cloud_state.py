@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 FILES = ("submission.csv", "report.json", "alternatives.json")
-JOURNAL = "submissions.json"
+OPTIONAL = ("submissions.json", "account-best.json")
 
 
 def validate(source, track):
@@ -31,9 +31,9 @@ def export_state(output, track, directory):
     try:
         for name in FILES:
             shutil.copyfile(source / name, directory / name)
-        journal = output / track / JOURNAL
-        if journal.is_file():
-            shutil.copyfile(journal, directory / JOURNAL)
+        for name in OPTIONAL:
+            if (output / track / name).is_file():
+                shutil.copyfile(output / track / name, directory / name)
         return validate(directory, track)
     except BaseException:
         shutil.rmtree(directory)
@@ -52,9 +52,9 @@ def restore_state(output, track, directory):
             shutil.copyfile(directory / name, stage / name)
         report = validate(stage, track)
         latest.symlink_to(stage.name, target_is_directory=True)
-        journal = directory / JOURNAL
-        if journal.is_file():
-            shutil.copyfile(journal, destination / JOURNAL)
+        for name in OPTIONAL:
+            if (directory / name).is_file():
+                shutil.copyfile(directory / name, destination / name)
         return report
     except BaseException:
         if not latest.is_symlink():

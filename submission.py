@@ -11,7 +11,7 @@ from pathlib import Path
 from kaggle_sources import COMPETITION, call
 
 OFFICIAL_PUZZLES_SHA256 = "b0c70d849eca078a0e1cf9a4f7b47fd40b7435663f6f84de6725f84724500428"
-HISTORY_LIMIT = 200
+PAGE_SIZE = 200
 DAILY_SUBMISSIONS = 5
 
 
@@ -66,6 +66,70 @@ def public_score(row):
     return int(score)
 
 
+def paged_history(client, request):
+    """Keep the SDK response envelope. The CLI discards next_page_token."""
+    rows, tokens, refs = [], set(), set()
+    while True:
+        response = client.list_submissions(request)
+        for row in response.submissions:
+            if not row.ref or row.ref in refs:
+                raise ValueError("Submission list changed during pagination. Retry next run.")
+            refs.add(row.ref)
+            rows.append({"ref": row.ref, "status": row.status.name,
+                         "date": row.date.isoformat() if row.date else None,
+                         "description": row.description, "publicScore": row.public_score})
+        token = response.next_page_token
+        if not token:
+            return rows
+        if token in tokens or not response.submissions:
+            raise ValueError("Invalid Kaggle page token sequence")
+        tokens.add(token)
+        request.page_token = token
+
+
+def sdk_history():
+    from kaggle import api
+    from kagglesdk.competitions.types.competition_api_service import ApiListSubmissionsRequest
+    request = ApiListSubmissionsRequest()
+    request.competition_name = COMPETITION
+    request.page_size = PAGE_SIZE
+    with api.build_kaggle_client() as client:
+        return paged_history(client.competitions.competition_api_client, request)
+
+
+def read_history(args):
+    # All hosted runners have the pinned SDK. Its response includes the cursor
+    # even when the server returns fewer records than the requested page size.
+    if getattr(args, "kaggle", None) == "kaggle":
+        return sdk_history()
+    # Local runs can use a separate CLI environment.
+    raw = call(args, "competitions", "submissions", COMPETITION,
+               "--page-size", str(PAGE_SIZE), "--format", "json", "-q").strip()
+    rows = [] if raw == "No submissions found" else json.loads(raw)
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("Unrecognized Kaggle submissions response.")
+    if len(rows) < PAGE_SIZE:
+        return rows
+    history = sdk_history()
+    if not {r.get("ref") for r in rows} <= {r["ref"] for r in history}:
+        raise ValueError("Incomplete Kaggle submission history")
+    return history
+
+
+def record_best(output, scores):
+    path = output / "account-best.json"
+    if path.exists():
+        saved = json.loads(path.read_text())
+        if saved.get("competition") != COMPETITION or type(saved.get("score")) is not int:
+            raise ValueError("Invalid saved account score")
+        scores = [*scores, saved["score"]]
+    if scores:
+        best = min(scores)
+        save_journal(path, {"competition": COMPETITION, "score": best})
+        return best
+    return None
+
+
 def consider_submission(args, output, csv_path, report, *, assisted=False):
     """Read the remote state first; only the explicit submit flag can upload."""
     track = "assisted" if assisted else "independent"
@@ -81,11 +145,10 @@ def consider_submission(args, output, csv_path, report, *, assisted=False):
         message += " via " + " + ".join(authors) + ", credits in run report"
     journal = output / "submissions.json"
     attempts = json.loads(journal.read_text()) if journal.is_file() else {}
-    raw = call(args, "competitions", "submissions", COMPETITION,
-               "--page-size", str(HISTORY_LIMIT), "--format", "json", "-q").strip()
-    history = [] if raw == "No submissions found" else json.loads(raw)
-    if not isinstance(history, list) or any(not isinstance(row, dict) for row in history):
-        raise ValueError("Unrecognized Kaggle submissions response.")
+    history = read_history(args)
+    scored_rows = [s for row in history if status_of(row) != "error"
+                   and (s := public_score(row)) is not None]
+    confirmed = record_best(output, scored_rows)
     remote = {row.get("description"): row for row in history}
     dirty = False
     for attempt in attempts.values():
@@ -101,19 +164,13 @@ def consider_submission(args, output, csv_path, report, *, assisted=False):
     if sha in attempts or existing is not None:
         previous = existing or {}
         return {"status": "skipped", "reason": "candidate already attempted", "score": score,
-                "kaggle_best": min((s for row in history if (s := public_score(row)) is not None), default=None),
+                "kaggle_best": confirmed,
                 "ref": previous.get("ref"), "actual": public_score(previous)}
-    if len(history) >= HISTORY_LIMIT:
-        return {"status": "skipped", "reason": "Kaggle history reached the listing limit", "score": score}
     if any(attempt["status"] == "unconfirmed" for attempt in attempts.values()):
         return {"status": "skipped", "reason": "a previous upload has not been confirmed", "score": score}
-    scores = []
-    for row in history:
-        scored = public_score(row)
-        if scored is not None:
-            scores.append(scored)
-        elif status_of(row) != "error":
-            return {"status": "skipped", "reason": "a Kaggle submission is awaiting a score", "score": score}
+    scores = [] if confirmed is None else [confirmed]
+    if any(public_score(row) is None for row in history if status_of(row) != "error"):
+        return {"status": "skipped", "reason": "a Kaggle submission is awaiting a score", "score": score}
     scores.extend(attempt["score"] for attempt in attempts.values() if attempt["status"] == "accepted")
     best = min(scores, default=None)
     result = {"score": score, "kaggle_best": best, "sha256": sha}
@@ -124,7 +181,7 @@ def consider_submission(args, output, csv_path, report, *, assisted=False):
             return {**result, "status": "skipped", "reason": "missing fresh public benchmark"}
         if score > report["benchmark"]:
             return {**result, "status": "skipped", "reason": "behind verified public benchmark"}
-        if best is None:
+        if not scored_rows:
             return {**result, "status": "skipped", "reason": "no confirmed account score"}
     if automatic_submissions_today(history, utc_day()) >= DAILY_SUBMISSIONS:
         return {**result, "status": "skipped", "reason": "daily submission limit reached"}

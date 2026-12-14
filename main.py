@@ -20,12 +20,13 @@ sys.path[:0] = [str(HANSEN), str(TOOLS / "santa-2026-codex-pipeline")]
 
 import elf
 import machine
+import frontier_cache
 from kaggle_sources import sync
 from search import compare
 from submission import OFFICIAL_PUZZLES_SHA256, consider_submission
 
 CODE_HASHES = {path.name: elf.sha256(path) for path in (
-    Path(__file__), ROOT / "kaggle_sources.py", ROOT / "search.py", ROOT / "submission.py",
+    Path(__file__), ROOT / "kaggle_sources.py", ROOT / "frontier_cache.py", ROOT / "reviewed_sources.json", ROOT / "search.py", ROOT / "submission.py",
     Path(elf.__file__), Path(machine.__file__),
 )}
 
@@ -34,13 +35,18 @@ def digest(program):
     return hashlib.sha256(json.dumps(program, separators=(",", ":")).encode()).hexdigest()
 
 
-def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None):
+def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None, known=None):
     """Read a full file or patch, retaining valid rows even if some fail."""
     reader = None
     try:
         file_hash = elf.sha256(source)
         if file_hash in notes["files"]:
             notes.setdefault("duplicates", {})[label] = notes["files"][file_hash]
+            return
+        if known and file_hash in known:
+            notes["files"][file_hash] = label
+            notes.setdefault("verified_files", []).append(dict(known[file_hash], source=label))
+            notes["hash_hits"] = notes.get("hash_hits", 0) + 1
             return
         with source.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream, strict=True)
@@ -73,7 +79,7 @@ def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None
                     public_lengths[key] = min(len(program), public_lengths.get(key, len(program)))
                 offer(key, program, {"source": label, "file_sha256": file_hash}, puzzles, best, alternatives)
             notes.setdefault("verified_files", []).append({
-                "source": label, "puzzles": len(valid),
+                "source": label, "sha256": file_hash, "puzzles": len(valid),
                 "score": sum(valid.values()) if len(valid) == len(puzzles) else None,
             })
     except (csv.Error, UnicodeError, OSError) as error:
@@ -205,6 +211,7 @@ def run(args, output, puzzles):
     latest = output / "latest"
     puzzle_hash = elf.sha256(args.puzzles)
     best, alternatives = {}, {}
+    state = {}
     recent = set()
     notes = {"files": {}, "rejected": 0, "examples": [], "file_errors": []}
     if latest.exists():
@@ -235,18 +242,23 @@ def run(args, output, puzzles):
         for key, program in baseline.items():
             offer(key, program, source, puzzles, best, alternatives)
     before = prior or lengths(best)
-    remote, sync_report = sync(args) if args.sync else ([], [])
+    validator = digest([puzzle_hash, CODE_HASHES])
+    index = frontier_cache.restore(state, args.out / "assisted/latest", validator) if args.sync else {}
+    remote, sync_report = sync(args, index) if args.sync else ([], [])
+    frontier_cache.replay(index, sync_report, notes)
     local = [(path, str(path)) for source in args.candidate
              for path in ([source] if source.is_file() else sorted(source.rglob("*.csv")))]
     if args.track == "public" and args.reference is not None:
         local.append((args.reference, str(args.reference)))
     public_lengths = {} if args.track == "public" else None
+    known = {f["sha256"]: f for row in index.values() for f in row["verified"]}
     for path, label in [*local, *remote]:
-        merge(path, label, puzzles, best, alternatives, notes, public_lengths)
+        merge(path, label, puzzles, best, alternatives, notes, public_lengths, known)
     if missing := puzzles.keys() - best.keys():
         raise ValueError(f"{len(missing)} puzzles without a valid program. Supply --baseline or --bootstrap. "
                          f"Source errors: {sync_report}")
     merged = lengths(best)
+    cache_report = frontier_cache.snapshot(index, sync_report, notes, state, prior, merged, best) if args.sync else {}
     recent = {key for key in merged if key in before and merged[key] < before[key]} or recent
     experiment, wins = compare(args, puzzles, best, alternatives, recent, merged, HANSEN)
     for key, (program, origin) in wins.items():
@@ -264,7 +276,8 @@ def run(args, output, puzzles):
         "public_input_puzzles": len(public_lengths) if public_lengths is not None else None,
         "public_input_score": sum(public_lengths.values())
         if public_lengths is not None and len(public_lengths) == len(puzzles) else None,
-        "sync": sync_report, "inputs": notes,
+        "sync": sync_report, "inputs": notes, "validator": validator, **cache_report,
+        "public_input_scope": "new files only" if cache_report.get("reuse_count") or notes.get("hash_hits") else "all",
         "changes": [{"id": key, "before": before.get(key), "after_merge": merged[key],
                      "after_search": final[key], "source": best[key][1]}
                     for key in puzzles if before.get(key) != final[key]],
@@ -318,6 +331,8 @@ def main():
                         help="Run Hansen and exit before merging, so a time limit can still save a finished stage.")
     parser.add_argument("--candidate", type=Path, action="append", default=[], help="Trusted CSV or a directory of CSVs.")
     parser.add_argument("--sync", action="store_true", help="Download fixed Kaggle sources to the public track.")
+    parser.add_argument("--light", action="store_true", help="Check only versioned inputs in a warm pool.")
+    parser.add_argument("--discussion-limit", type=int, default=10)
     parser.add_argument("--discover", type=int, default=0, metavar="N", help="Also inspect new Kaggle sources.")
     parser.add_argument("--discover-recent", type=int, default=None, metavar="N",
                         help="Notebooks sorted by last run. Defaults to --discover.")

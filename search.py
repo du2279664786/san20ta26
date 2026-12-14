@@ -38,6 +38,10 @@ def build(hansen, destination, modes=MODES):
             key.update(file.name.encode())
             key.update(file.read_bytes())
     scheduler = Path(__file__).with_name("reschedule.cpp")
+    local = {"reschedule": scheduler, "closure_pair": scheduler.with_name("neighborhoods.cpp"),
+             "recipes": scheduler.with_name("neighborhoods.cpp")}
+    if "closure_pair" in modes or "recipes" in modes:
+        key.update(local["recipes"].read_bytes())
     if "reschedule" in modes:
         key.update(scheduler.read_bytes())
     build_dir = destination / key.hexdigest()[:16]
@@ -48,8 +52,9 @@ def build(hansen, destination, modes=MODES):
         if not binary.is_file():
             with tempfile.TemporaryDirectory(dir=build_dir) as temp:
                 compiled = Path(temp) / mode
-                file = scheduler if mode == "reschedule" else source / (mode + ".cpp")
-                result = subprocess.run([*command, "-std=c++20", "-O3", "-I", str(source), str(file),
+                file = local.get(mode, source / (mode + ".cpp"))
+                flags = ["-DCLOSURE_PAIR"] if mode == "closure_pair" else []
+                result = subprocess.run([*command, *flags, "-std=c++20", "-O3", "-I", str(source), str(file),
                                          "-o", str(compiled)], capture_output=True, text=True, timeout=180)
                 if result.returncode:
                     raise ValueError(f"{mode} build failed: {result.stderr.strip()[-600:]}")

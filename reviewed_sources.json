@@ -1,0 +1,14 @@
+{
+  "ishankarnick/santa-2026-frontier-programs": {
+    "license": "apache-2.0", "file": "submission.csv", "credits": "per-puzzle"
+  },
+  "alexchilton/santa-2026-rudolph-programs": {
+    "license": "cc0-1.0", "file": "rudolph_programs.csv"
+  },
+  "zhurunda/santa-2026-verified-frontier-programs": {
+    "license": "cc0-1.0", "file": "submission.csv"
+  },
+  "viktorbarbarich/santa-2026-value-graph-lns-programs": {
+    "license": "cc0-1.0", "file": "best_programs.csv"
+  }
+}

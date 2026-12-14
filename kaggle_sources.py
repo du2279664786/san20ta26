@@ -18,6 +18,12 @@ MAX_CSV_SIZE = 32 * 1024 * 1024
 REF = re.compile(r"[A-Za-z0-9_-]+/[A-Za-z0-9_-]+")
 
 
+REVIEWED = json.loads((ROOT / "reviewed_sources.json").read_text())
+for name, spec in REVIEWED.items():
+    if not REF.fullmatch(name) or not spec.get("license") or not spec.get("file"):
+        raise ValueError("Invalid reviewed dataset specification")
+
+
 class NoCSVOutputs(ValueError):
     pass
 
@@ -84,7 +90,10 @@ def discover(args, sources, report):
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report.append({"source": f"discover kernels {sort}", "error": str(error)})
     try:
-        rows = read_json(args, "datasets", "list", "-s", "santa 2026", "--sort-by", "updated")
+        rows = read_json(args, "datasets", "list", "-s", "santa 2026", "--sort-by", "updated",
+                         "--page-size", str(max(1, dataset_limit)))
+        report.append({"source": "discover datasets", "status": "listed",
+                       "refs": [r.get("ref") for r in rows[:dataset_limit]]})
         for row in rows[:dataset_limit]:
             ref = row.get("ref", "")
             if REF.fullmatch(ref):
@@ -95,8 +104,12 @@ def discover(args, sources, report):
     from urllib.parse import urlsplit
 
     try:
-        topics = read_json(args, "competitions", "topics", "list", COMPETITION, "--sort-by", "new")
-        for topic in topics[:min(dataset_limit, 10)]:
+        count = bounded(getattr(args, "discussion_limit", 10))
+        if not count:
+            return
+        topics = read_json(args, "competitions", "topics", "list", COMPETITION,
+                           "--sort-by", "new", "--page-size", str(count))
+        for topic in topics[:count]:
             topic_id = str(topic["id"])
             result = read_json(args, "competitions", "topics", "show", COMPETITION, topic_id)
             sections = [result.get("topic", {}), *result.get("comments", [])]
@@ -138,12 +151,15 @@ def archive_csvs(stage):
                 yield path, f"{package.name}/{name}"
 
 
-def collect_source(args, kind, ref, version, cache):
+def collect_source(args, kind, ref, version, cache, previous=None):
     directory = cache / kind / Path(ref)
     directory.mkdir(parents=True, exist_ok=True)
     current = directory / "latest"
     download_ref = ref
     if kind == "dataset":
+        if (getattr(args, "light", False) and ref not in REVIEWED and version
+                and previous and previous.get("listed_at") == version):
+            return None, previous, "reused"
         try:
             output = call(args, "datasets", "status", ref, "--format", "json(current_version_number)")
             metadata = json.loads(output)
@@ -154,7 +170,18 @@ def collect_source(args, kind, ref, version, cache):
         except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
             if isinstance(error, FileNotFoundError) or "429" in str(error):
                 raise
-    if current.exists() and version:
+    # Report entries are only reused alongside the verified, cumulative pool.
+    # A missing version, changed validator or lost assisted checkpoint forces a fetch.
+    if version and previous and previous["version"] == version:
+        if kind == "dataset" and ref in REVIEWED:
+            with tempfile.TemporaryDirectory() as temp:
+                call(args, "datasets", "metadata", ref, "-p", temp)
+                info = json.loads((Path(temp) / "dataset-metadata.json").read_text())
+                names = [x["name"].lower() for x in info.get("info", info).get("licenses", [])]
+                if names != [REVIEWED[ref]["license"]]:
+                    raise ValueError("Reviewed dataset license changed")
+        return None, previous, "reused"
+    if current.exists() and version and not (kind == "dataset" and ref in REVIEWED):
         snapshot = current.resolve()
         previous = json.loads((snapshot / "source.json").read_text())
         if previous["version"] == version:
@@ -172,7 +199,8 @@ def collect_source(args, kind, ref, version, cache):
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
         else:
-            call(args, "kernels", "output", ref, "-p", str(stage), "-q")
+            call(args, "kernels", "output", ref, "-p", str(stage), "-q",
+                 "--file-pattern", r"(?i)\.(csv|zip)$")
         files = {str(p.relative_to(stage)): str(p.relative_to(stage))
                  for p in sorted(stage.rglob("*.csv")) if p.is_file() and p.stat().st_size <= MAX_CSV_SIZE}
         files.update((str(p.relative_to(stage)), member) for p, member in archive_csvs(stage))
@@ -189,14 +217,20 @@ def collect_source(args, kind, ref, version, cache):
         raise
 
 
-def sync(args):
+def sync(args, index=None):
+    index = index or {}
     sources = {tuple(line.split()): None for line in FIXED.read_text().splitlines()
                if line.strip() and not line.lstrip().startswith("#")}
     candidates, report = [], []
     if args.discover or args.discover_recent or args.discover_score:
-        priority = {key: value for key, value in sources.items() if key[0] == "dataset"}
+        priority = {("dataset", ref): None for ref in REVIEWED}
+        priority.update({key: value for key, value in sources.items() if key[0] == "dataset"})
         discover(args, priority, report)
         sources = {**priority, **{key: value for key, value in sources.items() if key not in priority}}
+    if getattr(args, "light", False) and index:
+        # Unversioned fixed kernels and forum links are checked in full rounds.
+        sources = {k:v for k,v in sources.items()
+                   if v or (k[0] == "dataset" and k[1] in REVIEWED)}
     cache = args.cache
     blocked = False
     for (kind, ref), version in sources.items():
@@ -206,14 +240,16 @@ def sync(args):
             if blocked:
                 raise ValueError("download skipped after rate limit or missing CLI")
             try:
-                path, receipt, status = collect_source(args, kind, ref, version, cache)
+                path, receipt, status = collect_source(args, kind, ref, version, cache, index.get(source_id))
             except (ValueError, subprocess.TimeoutExpired) as error:
                 if not isinstance(error, subprocess.TimeoutExpired) and "connection failed" not in str(error):
                     raise
                 time.sleep(2)
-                path, receipt, status = collect_source(args, kind, ref, version, cache)
-            report.append({"source": source_id, "owner": receipt.get("owner"),
+                path, receipt, status = collect_source(args, kind, ref, version, cache, index.get(source_id))
+            report.append({"source": source_id, "owner": receipt.get("owner"), "listed_at": version,
                            "version": receipt["version"], "licenses": receipt.get("licenses", []), "status": status})
+            if status == "reused":
+                continue
         except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as error:
             entry = {"source": source_id, "used_cache": receipt_path.exists()}
             if isinstance(error, NoCSVOutputs):

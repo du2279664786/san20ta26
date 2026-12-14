@@ -14,17 +14,16 @@ from pathlib import Path
 import main
 import search
 from main import elf, machine, ROOT, HANSEN, OFFICIAL_PUZZLES_SHA256
-from submission import consider_submission, public_score, status_of
-from kaggle_sources import call, COMPETITION
+from submission import consider_submission, public_score, status_of, record_best
+from kaggle_sources import call, COMPETITION, REVIEWED
 
-SOURCES = {
-    "ishankarnick/santa-2026-frontier-programs": ("apache-2.0", "submission.csv"),
-    "alexchilton/santa-2026-rudolph-programs": ("cc0-1.0", "rudolph_programs.csv"),
-}
+SOURCES = REVIEWED
+ACTIVE = ("downloaded", "cached", "reused")
 
 
 def load_source(cache, ref, puzzles):
-    license_id, filename = SOURCES[ref]
+    spec = SOURCES[ref]
+    license_id, filename = spec["license"], spec["file"]
     folder = (cache / "dataset" / ref / "latest").resolve(strict=True)
     receipt = json.loads((folder / "source.json").read_text())
     version = str(receipt["version"])
@@ -46,7 +45,7 @@ def load_source(cache, ref, puzzles):
             programs = elf.read_submission(path)
             credit["sha256"] = elf.sha256(path)
             credit["score"] = elf.score(list(puzzles.values()), programs)
-        if ref.startswith("ishankarnick/"):
+        if spec.get("credits") == "per-puzzle":
             credit["notice"] = read("CREDITS.md", 100_000).decode("utf-8-sig")
             rows = list(csv.DictReader(io.StringIO(read("sources.csv", 500_000).decode("utf-8-sig"))))
             authors = {r["id"]: r["source"] for r in rows}
@@ -66,7 +65,7 @@ def benchmark(public, puzzles):
         raise ValueError("Wrong public checkpoint")
     rows = report["sync"]
     refs = next((r["refs"] for r in rows if r["source"] == "discover kernels scoreAscending" and "refs" in r), [])
-    current = {r["source"] for r in rows if r.get("status") in ("downloaded", "cached")}
+    current = {r["source"] for r in rows if r.get("status") in ACTIVE}
     hits = sum(f"kernel:{ref}" in current for ref in set(refs))
     files = report["inputs"].get("verified_files", [])
     scores = [f["score"] for f in files if f["score"] is not None]
@@ -83,7 +82,8 @@ def benchmark(public, puzzles):
     if scores and report["final"] > min(scores):
         raise ValueError("Public fusion regressed against a verified input")
     recent = next((r["refs"] for r in rows if r["source"] == "discover kernels dateRun" and "refs" in r), [])
-    return report, {"listed": len(refs), "recent_unique": len(set(recent)-set(refs)), "downloaded": hits,
+    return report, {"listed": len(refs), "reused": report.get("reuse_count", 0),
+                    "hash_hits": report["inputs"].get("hash_hits", 0), "week": report.get("week", {}), "recent_unique": len(set(recent)-set(refs)), "downloaded": hits,
                     "source_errors": sum("error" in r for r in rows),
                     "full_files": len(scores), "best_file": min(scores, default=None),
                     "top_scores": notebook_scores}
@@ -102,43 +102,60 @@ def plan(puzzles, best, alternatives, changed, visits, batch, limit):
 
 
 def optimize(args, puzzles, best, alternatives, changed, visits):
-    modes = ("reschedule", "anneal_seeded", "incremental")
+    modes = ("reschedule", "anneal_seeded", "incremental", "closure_pair", "recipes")
     binaries = search.build(HANSEN, args.out / "bin", modes)
-    hashes = {m: elf.sha256(path) for m, path in binaries.items()}
-    stats = {}
-    def phase(mode, keys, rounds, batch):
-        stats[mode] = {"tested": len(keys), "saved": 0, "timeouts": 0, "rounds": rounds}
-        def worker(key):
-            seed = (batch * 1009 + int(key[-4:])) % 2**32
-            parents = [best[key]]
-            if mode != "incremental":
-                parents += alternatives.get(key, [])
-            tapes = [p[0] for p in parents]
-            try:
-                result = search.search_one(binaries[mode], puzzles[key], mode, tapes, seed, 40, rounds)
-            except subprocess.TimeoutExpired:
-                return key, None
-            if len(result) >= len(tapes[0]):
-                return key, ()
-            return key, (result, {"source": mode, "binary_sha256": hashes[mode],
-                                  "seed": seed, "rounds": rounds,
-                                  "parent_sha256": [main.digest(p) for p in tapes],
-                                  "parent_sources": [p[1] for p in parents]})
-        with ThreadPoolExecutor(max_workers=args.workers) as pool:
-            for key, win in pool.map(worker, keys):
-                if win is None:
-                    stats[mode]["timeouts"] += 1
-                elif win:
-                    stats[mode]["saved"] += len(best[key][0]) - len(win[0])
-                    main.offer(key, *win, puzzles, best, alternatives)
-        print(mode, stats[mode], flush=True)
-    phase("reschedule", sorted(puzzles), 1500000, args.batch)
+    hashes = {k: elf.sha256(v) for k,v in binaries.items()}
+    stats, trials = {}, {}
+
+    def compete(arms, keys, rounds):
+        # Freeze all parents until every arm has returned. Attribute ties once.
+        winners = {}
+        for mode in arms:
+            stat = stats[mode] = dict(tested=len(keys), saved=0, standalone=0, timeouts=0,
+                                     rounds=rounds, seconds_limit=40, solver_seconds=0)
+            def worker(key):
+                seed = (args.batch * 1009 + int(key[-4:])) % 2**32
+                parents = [best[key]]
+                if mode in ("anneal_seeded", "reschedule"):
+                    parents += alternatives.get(key, [])
+                tapes = [p[0] for p in parents]
+                start = time.monotonic()
+                try:
+                    result = search.search_one(binaries[mode], puzzles[key], mode, tapes, seed, 40, rounds)
+                except subprocess.TimeoutExpired:
+                    return key, None, time.monotonic()-start
+                duration = time.monotonic()-start
+                if len(result) >= len(tapes[0]):
+                    return key, (), duration
+                return key, (result, {"source": mode, "binary_sha256": hashes[mode],
+                                      "seed": seed, "rounds": rounds,
+                                      "parent_sha256": [main.digest(p) for p in tapes],
+                                      "parent_sources": [p[1] for p in parents]}), duration
+            with ThreadPoolExecutor(max_workers=args.workers) as pool:
+                for key, win, elapsed in pool.map(worker, keys):
+                    stat["solver_seconds"] += elapsed
+                    gain = len(best[key][0])-len(win[0]) if win else 0
+                    if mode != "reschedule":
+                        trials.setdefault(key, {})[mode] = dict(seconds=round(elapsed,4), gain=gain,
+                                                                 timeout=win is None)
+                    if win is None:
+                        stat["timeouts"] += 1
+                    elif win:
+                        stat["standalone"] += gain
+                        if key not in winners or len(win[0]) < len(winners[key][0]):
+                            winners[key] = win
+        for key, (tape, origin) in winners.items():
+            stats[origin["source"]]["saved"] += len(best[key][0])-len(tape)
+            main.offer(key, tape, origin, puzzles, best, alternatives)
+        for mode in arms:
+            print(mode, stats[mode], flush=True)
+
+    compete(modes[:1], sorted(puzzles), 1500000)
     keys = plan(puzzles, best, alternatives, changed, visits, args.batch, args.limit)
-    phase("anneal_seeded", keys, args.rounds, args.batch)
-    phase("incremental", keys, args.rounds, args.batch + 100000)
+    compete(modes[1:], keys, args.rounds)
     for key in keys:
         visits[key] = visits.get(key, 0) + 1
-    return {"stats": stats, "deep_ids": keys, "binary_sha256": hashes}
+    return {"stats": stats, "deep_ids": keys, "trials": trials, "binary_sha256": hashes}
 
 
 def build(args, output):
@@ -167,27 +184,46 @@ def build(args, output):
                 elf.check(puzzles[key], tape)
                 main.offer(key, tape, origin, puzzles, best, alternatives)
     prior = main.lengths(best)
-    loaded = []
-    for name in SOURCES:
-        if not any(r["source"] == "dataset:" + name and r.get("status") in ("downloaded", "cached")
-                   for r in ref["sync"]):
-            print("::warning::Unavailable reviewed source " + name)
+    loaded, unavailable = [], []
+    for name, spec in SOURCES.items():
+        entry = next((r for r in ref["sync"] if r["source"] == "dataset:"+name and
+                      r.get("status") in ACTIVE), None)
+        if entry is None:
+            unavailable.append(name)
             continue
-        source, credit, programs = load_source(args.cache, name, puzzles)
-        if not any(r["source"] == "dataset:" + name and r.get("status") in ("downloaded", "cached")
-                   and str(r["version"]) == source.split("/")[-1] for r in ref["sync"]):
-            raise ValueError(f"Source not refreshed: {name}")
+        identity = f"{name}/versions/{entry['version']}"
+        if entry["status"] == "reused":
+            if (identity not in credits or credits[identity]["license"] != spec["license"]
+                    or [v.lower() for v in entry["licenses"]] != [spec["license"]]):
+                raise ValueError("Unverified cached source " + name)
+            loaded.append(identity)
+            continue
+        try:
+            source, credit, programs = load_source(args.cache, name, puzzles)
+        except (OSError, KeyError, ValueError, TypeError, csv.Error, zipfile.BadZipFile) as exc:
+            print("::warning::Reviewed source excluded", name, type(exc).__name__)
+            unavailable.append(name)
+            continue
+        if source != identity:
+            raise ValueError("Version changed during refresh: " + name)
         if source in credits and credits[source]["sha256"] != credit["sha256"]:
             raise ValueError(f"Changed version contents: {source}")
         credits[source] = credit
         loaded.append(source)
         for key, tape in programs.items():
             main.offer(key, tape, {"source": source}, puzzles, best, alternatives)
+    coverage["unavailable"] = unavailable
     if not loaded:
         raise ValueError("No refreshed reviewed dataset. Retain the last checkpoint.")
     merged = main.lengths(best)
     changed = {k for k in prior if merged[k] < prior[k]}
-    experiment = optimize(args, puzzles, best, alternatives, changed, visits)
+    contribution = {name: 0 for name in loaded}
+    for key in changed:
+        contribution[best[key][1]["source"]] += prior[key]-merged[key]
+    if getattr(args, "light", False) and prior:
+        experiment = {"stats": {}, "deep_ids": [], "light": True}
+    else:
+        experiment = optimize(args, puzzles, best, alternatives, changed, visits)
     final = main.lengths(best)
     if any(final[k] > v for k,v in prior.items()) or sum(final.values()) > min(credits[s]["score"] for s in loaded):
         raise ValueError("Regression in assisted pool")
@@ -197,14 +233,25 @@ def build(args, output):
     if score != machine.score(machine.load_puzzles(puzzles_path), machine.load_programs(path)):
         raise ValueError("Two verifiers disagree")
     before = sum(prior.values()) if prior else None
-    report = {"track": "assisted", "puzzles": len(puzzles), "puzzles_sha256": elf.sha256(puzzles_path),
+    # Keep the first provider of a new winning row, not every identical mirror.
+    now = time.time()
+    events = [e for e in (prev.get("gain_events", []) if prior else []) if e["at"] >= now - 7*86400]
+    if any(contribution.values()):
+        events.append({"at": now, "saved": {k:v for k,v in contribution.items() if v}})
+    weekly = {}
+    for event in events:
+        for source, gain in event["saved"].items():
+            refname = source.split("/versions/")[0]
+            weekly[refname] = weekly.get(refname, 0) + gain
+    report = {"track": "assisted", "gain_events": events, "week_gain": weekly, "puzzles": len(puzzles), "puzzles_sha256": elf.sha256(puzzles_path),
               "sha256": elf.sha256(path), "before": before, "merged": sum(merged.values()), "final": score,
               "search_gain": sum(merged.values())-score, "benchmark": ref["final"], "coverage": coverage,
-              "fresh": bool(coverage["top_scores"]),
+              "fresh": bool(coverage["top_scores"]), "source_gain": contribution,
               "built_at": time.time(), "current_sources": loaded, "credits": credits, "visits": visits, "experiment": experiment,
               "origins": {k:v[1] for k,v in best.items()}, "batch": args.batch,
               "code_sha256": {**main.CODE_HASHES, "assisted.py": elf.sha256(__file__),
-                              "reschedule.cpp": elf.sha256(ROOT / "reschedule.cpp")}}
+                              "reschedule.cpp": elf.sha256(ROOT / "reschedule.cpp"),
+                              "neighborhoods.cpp": elf.sha256(ROOT / "neighborhoods.cpp")}}
     (stage / "report.json").write_text(json.dumps(report, indent=2))
     (stage / "alternatives.json").write_text(json.dumps(alternatives))
     main.publish_latest(stage.with_suffix(".link"), stage, latest)
@@ -233,6 +280,14 @@ def describe(report):
         f"- 本轮完整文件最佳 {coverage['best_file']}，公开逐题融合及历史最佳 {report['benchmark']}。",
         f"- 有来源记录的候选，上轮 {report['before']}，本轮融合 {report['merged']}，搜索后 {report['final']}。"
         f" 相对公开基准 {report['final'] - report['benchmark']:+d} 步（越低越好）。",
+        f"- 近期去重补充 {coverage['recent_unique']} 个，复用 {coverage['reused']} 个来源，"
+        f"另有 {coverage['hash_hits']} 个文件命中历史哈希。已核验数据集可用 {len(report['current_sources'])}/{len(SOURCES)}。",
+        "- 本轮融合贡献 " + (", ".join(f"{name.split('/')[0]} {gain}" for name,gain in report["source_gain"].items() if gain) or "0"),
+        "- 近七天参赛来源净贡献（步） " + (", ".join(f"{ref} {n}" for ref,n in report["week_gain"].items()) or "暂无"),
+        "- 近七天公开来源净贡献（步） " + (", ".join(f"{name} {gain}" for name,gain in
+            list(coverage["week"].get("saved", {}).items())[:5]) or "暂无"),
+        "- 搜索去重净收益（步） " + (", ".join(f"{name} {stat['saved']}" for name,stat in
+            report["experiment"]["stats"].items()) or "轻量同步"),
         f"- 深搜累计覆盖 {len(report['visits'])}/1000 题。逐题来源与搜索记录见 report.json。",
     ]
 
@@ -298,6 +353,8 @@ def decide(args, output, report):
     decision = consider_submission(args, output, path, report, assisted=True)
     if decision["status"] == "accepted":
         confirm(args, decision)
+        if decision["status"] == "scored":
+            record_best(output, [decision["actual"]])
     summary([f"- Kaggle 决策 `{decision['status']}`，原因 {decision.get('reason','—')}，"
              f"账号提交前最佳 {decision.get('kaggle_best','—')}，提交编号 {decision.get('ref','—')}，"
              f"实际得分 {decision.get('actual','—')}。"])
@@ -313,6 +370,7 @@ def cli():
     parser.add_argument("--out", type=Path, default=ROOT / "out")
     parser.add_argument("--cache", type=Path, default=ROOT / "downloads")
     parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--light", action="store_true", help="Only refresh, merge and verify a warm pool.")
     parser.add_argument("--limit", type=int, default=40)
     parser.add_argument("--rounds", type=int, default=1000)
     parser.add_argument("--workers", type=int, default=2)

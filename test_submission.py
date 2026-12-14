@@ -39,6 +39,7 @@ class SubmissionTest(unittest.TestCase):
         with patch.object(submission, "call", return_value=same_score) as api:
             self.assertEqual(self.consider()["reason"], "score did not improve")
         self.assertEqual(api.call_count, 1)
+        self.report["final"] -= 1  # Still beats the persisted account best.
         with patch.object(submission, "call", side_effect=[self.history, '{"numAllowedNow":0}']) as api:
             self.assertEqual(self.consider()["reason"], "no Kaggle submission quota")
         self.assertEqual(api.call_count, 2)
@@ -57,6 +58,20 @@ class SubmissionTest(unittest.TestCase):
         self.report["sha256"] = "c" * 64
         with patch.object(submission, "call", return_value=self.history) as api:
             self.assertEqual(self.consider()["reason"], "a previous upload has not been confirmed")
+        self.assertEqual(api.call_count, 1)
+
+    def test_five_automatic_submissions_fill_the_day(self):
+        day = "2026-12-13"
+        rows = [
+            {"description": f"Santa independent {130000 - index} sha256:{index}",
+             "publicScore": str(130000 - index), "status": "complete", "date": f"{day}T01:00:00Z"}
+            for index in range(5)
+        ]
+        self.report["final"] = 100000
+        self.report["sha256"] = "e" * 64
+        with patch.object(submission, "utc_day", return_value=day), patch.object(
+                submission, "call", return_value=json.dumps(rows)) as api:
+            self.assertEqual(self.consider()["reason"], "daily submission limit reached")
         self.assertEqual(api.call_count, 1)
 
     def test_public_track_and_pending_submission_are_blocked(self):
