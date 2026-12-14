@@ -73,8 +73,8 @@ def lower_bound(puzzle):
 
 
 def slack_gap(key, puzzles, merged, reference):
-    """Prefer the distance behind a public length. Otherwise use the simple bound."""
-    if key in reference:
+    """Rank puzzles still behind a public length, then puzzles furthest from the simple bound."""
+    if key in reference and merged[key] > reference[key]:
         return merged[key] - reference[key]
     return merged[key] - lower_bound(puzzles[key])
 
