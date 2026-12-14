@@ -28,11 +28,11 @@
 
 公开路线提供质量基准，另用 assisted 路线合并已核对来源并提交。Kaggle 规则 C.14(a) 要求参赛者对提交的原创性及授权权利作出保证。公开 CSV 的指令重放只能验证结果是否合法，提交前仍需确认来源与参赛资格。[比赛规则](https://www.kaggle.com/competitions/santa-2026/rules)
 
-## 每日公开辅助提交
+## 公开辅助提交
 
-在 GitHub Actions 的 Santa 2026 public refresh 看 Summary。北京时间 05:17 计划启动一次，实际执行可能延迟。推送代码只预检，手动运行默认允许达标提交。设置仓库变量 `SANTA_ASSISTED_SUBMIT=false` 只预检，设置 `SANTA_SCHEDULE_ENABLED=false` 暂停这条定时路线。
+在 GitHub Actions 的 Santa 2026 public refresh 看 Summary。计划从北京时间 01:17 起每两小时运行一次，每天 12 轮，实际执行可能延迟。推送代码只预检，手动运行默认允许达标提交。设置仓库变量 `SANTA_ASSISTED_SUBMIT=false` 只预检，设置 `SANTA_SCHEDULE_ENABLED=false` 暂停这条定时路线。
 
-1. 按分数升序查 20 个 Notebook、按最近运行补充最多 20 个不重复的 Notebook，再查 10 个数据集及固定源和讨论区。只处理数据，不执行下载的代码。列表有重叠，也可能没有可读输出。按题合并有效程序，保留历史最佳。Summary 中的样本排名只覆盖本轮可验证的高分列表。覆盖不足时查看公开基准 report.json 的 sync 和 inputs，以及辅助结果 report.json 的 coverage。每日决策同时记录公开榜前 10% 和前 5% 的参考分数和严格超过同分所需的步数。
+1. 按分数升序查 20 个 Notebook、按最近运行补充最多 20 个不重复的 Notebook，再查 10 个数据集及固定源和讨论区。只处理数据，不执行下载的代码。列表有重叠，也可能没有可读输出。按题合并有效程序，保留历史最佳。Summary 中的样本排名只覆盖本轮可验证的高分列表。覆盖不足时查看公开基准 report.json 的 sync 和 inputs，以及辅助结果 report.json 的 coverage。每轮决策同时记录公开榜前 10% 和前 5% 的参考分数和严格超过同分所需的步数。
 2. 参赛候选来自 [Ishan Karnick 的 Frontier Programs](https://www.kaggle.com/datasets/ishankarnick/santa-2026-frontier-programs) 和 [Alex Chilton 的 Rudolph](https://www.kaggle.com/datasets/alexchilton/santa-2026-rudolph-programs)。检查版本、Apache-2.0 或 CC0-1.0 许可和来源清单。保留 Frontier 的 CREDITS.md 与每题原作者，CC0 部分仍为 CC0。历史解和备选保存在 assisted 检查点。其他来源只参与基准，超过候选时等待已核对来源跟进或搜索赶上。
 3. 对全体题合并中间值、尝试删去节点并重排寄存器，再对 40 题各跑两种 Wang 搜索。优先考虑新纪录和不同中间值，另留名额给访问最少的题。搜索引用 Hansen0223/Santa_2026 的 generative/wang，源自 [Wang Jakie](https://www.kaggle.com/code/wangjakie/santa-2026-arithmetic-recipe-pool-and-milp)，保留上游 Apache-2.0 许可与 NOTICE。改动是新增图重排和调度搜索。
 4. 两个解释器复验。取得本轮可复验的高分 Notebook 样本、达到公开逐题融合基准且严格优于 Kaggle 已评分最佳时才上传。记录哈希、提交编号与实际分数。accepted_pending 表示已接收、尚待评分。若单次上传未确认，核对 Kaggle 历史后再处理。每次可从 Actions 下载 santa-assisted-state，长期归档请在到期前保存。
@@ -70,7 +70,7 @@ python3 -B assisted.py --check-submit
 
 | 北京时间 | 工作流 | 工作内容 |
 | --- | --- | --- |
-| 05:17 | Santa 2026 public refresh | 发现公开基准，融合有来源记录的程序，重排与轮换搜索，达标后提交 |
+| 01:17 至 23:17，每两小时 | Santa 2026 public refresh | 发现公开基准，融合有来源记录的程序，重排与轮换搜索，达标后提交 |
 | 12:17 | Santa 2026 Wang search | 从独立程序池出发搜索，公开结果只提供题目排序所需的步数 |
 | 18:17 | Santa 2026 independent | 用 Hansen 标准配置构造和改进独立程序 |
 

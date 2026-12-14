@@ -20,7 +20,8 @@ on:
       - 'kaggle_sources.py'
       - 'cloud_state.py'
   schedule:
-    - cron: '17 21 * * *'
+    # UTC odd hours also land on odd hours in Beijing (UTC+8).
+    - cron: '17 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
 
 permissions:
   contents: read
