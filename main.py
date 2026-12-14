@@ -147,11 +147,18 @@ def run_hansen(args, resume):
     subprocess.run(command, cwd=HANSEN, check=True)
 
 
+def hansen_will_run(args):
+    """Match the early exits in improve_with_hansen."""
+    if args.profile == "quick" and not (args.bootstrap or args.hansen_only):
+        return False
+    if args.profile == "quick" and args.baseline.exists() and not args.hansen_only:
+        return False
+    return True
+
+
 def improve_with_hansen(args, latest):
     """Build or resume a Hansen profile. Quick keeps the current one-shot behavior."""
-    if args.profile == "quick" and not (args.bootstrap or args.hansen_only):
-        return
-    if args.profile == "quick" and args.baseline.exists() and not args.hansen_only:
+    if not hansen_will_run(args):
         return
     if not args.baseline.exists() and latest.exists():
         args.baseline.parent.mkdir(parents=True, exist_ok=True)
@@ -194,6 +201,12 @@ def run(args, output, puzzles):
                     offer(key, program, origin, puzzles, best, alternatives)
                 except (KeyError, ValueError, TypeError):
                     raise ValueError(f"Invalid saved alternative for {key}") from None
+    for key, program in (args.reference_programs or {}).items():
+        offer(key, program, args.reference_origin, puzzles, best, alternatives)
+    if args.reference_programs and hansen_will_run(args) and len(best) == len(puzzles):
+        args.baseline.parent.mkdir(parents=True, exist_ok=True)
+        elf.write_submission(args.baseline, list(puzzles.values()),
+                             {key: value[0] for key, value in best.items()})
     prior = lengths(best)
     improve_with_hansen(args, latest)
     if args.hansen_only:
@@ -229,6 +242,7 @@ def run(args, output, puzzles):
         "merge_gain": None if total_before is None else total_before - sum(merged.values()),
         "search_gain": sum(merged.values()) - sum(final.values()), "experiment": experiment,
         "recent_merge_ids": sorted(recent),
+        "reference_score": args.reference_score,
         "public_input_puzzles": len(public_lengths) if public_lengths is not None else None,
         "public_input_score": sum(public_lengths.values())
         if public_lengths is not None and len(public_lengths) == len(puzzles) else None,
@@ -264,8 +278,13 @@ def run(args, output, puzzles):
     print(latest / "report.json")
     partial = any(entry.get("error") for entry in sync_report) or notes["file_errors"]
     if args.submit or args.check_submit:
-        decision = ({"status": "skipped", "reason": "local run had errors"} if partial else
-                    consider_submission(args, output, csv_path, report))
+        if args.reference_score is not None and report["final"] >= args.reference_score:
+            decision = {"status": "skipped", "reason": "did not beat the public programs",
+                        "score": report["final"], "public_score": args.reference_score}
+        elif partial:
+            decision = {"status": "skipped", "reason": "local run had errors"}
+        else:
+            decision = consider_submission(args, output, csv_path, report)
         print(json.dumps({"kaggle_submission": decision}, ensure_ascii=False))
     return 2 if partial else 0
 
@@ -295,7 +314,7 @@ def main():
     parser.add_argument("--offset", type=int, default=0,
                         help="Rotate the slack window by this many ranked puzzles.")
     parser.add_argument("--reference", type=Path, default=None,
-                        help="Use this CSV's program lengths to rank slack. Its programs are not copied.")
+                        help="Adopt shorter programs from this CSV, and rank the search by what remains.")
     parser.add_argument("--holdout", action="store_true", help="Exclude the last experiment's topic IDs.")
     parser.add_argument("--seconds", type=int, default=30, help="Time limit per solver invocation.")
     parser.add_argument("--kaggle", default=os.environ.get("SANTA_KAGGLE", "kaggle"))
@@ -327,10 +346,15 @@ def main():
         competition_data(args)
     puzzles = {p.id: p for p in elf.read_puzzles(args.puzzles)}
     args.reference_lengths = {}
+    args.reference_programs = None
+    args.reference_origin = None
+    args.reference_score = None
     if args.reference is not None:
         reference_programs = elf.read_submission(args.reference)
-        elf.score(list(puzzles.values()), reference_programs)
+        args.reference_score = elf.score(list(puzzles.values()), reference_programs)
         args.reference_lengths = {key: len(program) for key, program in reference_programs.items()}
+        args.reference_programs = reference_programs
+        args.reference_origin = {"source": str(args.reference), "file_sha256": elf.sha256(args.reference)}
     if set(puzzles) != {f"scored_{i:04d}" for i in range(1, 1001)}:
         raise ValueError("Expected 1,000 unique official scored IDs.")
     if (args.submit or args.check_submit) and elf.sha256(args.puzzles) != OFFICIAL_PUZZLES_SHA256:
