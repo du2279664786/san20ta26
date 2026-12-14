@@ -12,6 +12,14 @@ on:
         required: false
         type: boolean
         default: false
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/santa-wang.yml'
+      - 'main.py'
+      - 'search.py'
+      - 'submission.py'
+      - 'cloud_state.py'
   schedule:
     - cron: '17 4 * * *'
 
@@ -25,7 +33,7 @@ concurrency:
 
 jobs:
   search:
-    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_WANG_ENABLED != 'false') }}
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name != 'schedule' || vars.SANTA_WANG_ENABLED != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 160
     defaults:
@@ -115,9 +123,13 @@ jobs:
           if [ ! -f out/independent/latest/submission.csv ]; then
             bootstrap=(--bootstrap)
           fi
+          limit=20
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            limit=4
+          fi
           status=0
           python -B main.py --track independent --experiment --cohort slack \
-            --limit 20 --offset "$offset" --seconds 45 --search-workers 2 \
+            --limit "$limit" --offset "$offset" --seconds 45 --search-workers 2 \
             --seed-batch "$GITHUB_RUN_NUMBER" "${bootstrap[@]}" "${reference[@]}" || status=$?
           if [ "$status" -eq 2 ]; then
             echo '::warning::Some searches failed. The verified result will be saved.'

@@ -2,6 +2,14 @@ name: Santa 2026 public refresh
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/santa-sync.yml'
+      - 'main.py'
+      - 'search.py'
+      - 'kaggle_sources.py'
+      - 'cloud_state.py'
   schedule:
     - cron: '17 21 * * *'
 
@@ -15,7 +23,7 @@ concurrency:
 
 jobs:
   refresh:
-    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_SCHEDULE_ENABLED != 'false') }}
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name != 'schedule' || vars.SANTA_SCHEDULE_ENABLED != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 75
     defaults:
@@ -88,10 +96,14 @@ jobs:
             echo '::error::Set the KAGGLE_API_TOKEN repository secret before running the refresh.'
             exit 1
           fi
+          probe=()
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            probe=(--cohort slack --limit 4)
+          fi
           status=0
           sh ./run.sh --track public --sync --discover 10 --discover-recent 20 --discover-score 20 \
             --baseline data/sample_submission.csv --experiment --seconds 30 --search-workers 2 \
-            --seed-batch "$GITHUB_RUN_NUMBER" || status=$?
+            --seed-batch "$GITHUB_RUN_NUMBER" "${probe[@]}" || status=$?
           if [ "$status" -eq 2 ]; then
             echo '::warning::Some sources or searches failed. The verified pool and diagnostics will be saved.'
           elif [ "$status" -ne 0 ]; then
