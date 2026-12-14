@@ -40,6 +40,7 @@ def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None
     try:
         file_hash = elf.sha256(source)
         if file_hash in notes["files"]:
+            notes.setdefault("duplicates", {})[label] = notes["files"][file_hash]
             return
         with source.open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream, strict=True)
@@ -47,6 +48,7 @@ def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None
             if not {"id", "program"}.issubset(fields):
                 return
             notes["files"][file_hash] = label
+            valid = {}
             for row in reader:
                 key = row.get("id")
                 try:
@@ -66,9 +68,14 @@ def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None
                     if len(notes["examples"]) < 20:
                         notes["examples"].append([label, reader.line_num, key, str(error)])
                     continue
+                valid[key] = min(len(program), valid.get(key, len(program)))
                 if public_lengths is not None:
                     public_lengths[key] = min(len(program), public_lengths.get(key, len(program)))
                 offer(key, program, {"source": label, "file_sha256": file_hash}, puzzles, best, alternatives)
+            notes.setdefault("verified_files", []).append({
+                "source": label, "puzzles": len(valid),
+                "score": sum(valid.values()) if len(valid) == len(puzzles) else None,
+            })
     except (csv.Error, UnicodeError, OSError) as error:
         notes["file_errors"].append([label, reader.line_num if reader else 0, str(error)])
 
@@ -97,7 +104,7 @@ def offer(key, program, origin, puzzles, best, alternatives):
         if len(candidate) > len(winner) + 5:
             continue
         signature = frozenset(s.output for s in elf.replay(puzzle, candidate) if s.output not in targets)
-        if not signature or any(len(signature & old) >= 0.95 * max(len(signature), len(old)) for old in seen):
+        if not signature or signature in seen:
             continue
         seen.add(signature)
         selected.append((candidate, provenance))

@@ -25,7 +25,7 @@ SEEDS = (737049, 737050, 737051)
 ROUNDS = 350
 
 
-def build(hansen, destination):
+def build(hansen, destination, modes=MODES):
     source = hansen / "generative/wang"
     command = shlex.split(os.environ.get("CXX", "c++"))
     if not command:
@@ -37,15 +37,19 @@ def build(hansen, destination):
         if file.suffix in {".cpp", ".inc"}:
             key.update(file.name.encode())
             key.update(file.read_bytes())
+    scheduler = Path(__file__).with_name("reschedule.cpp")
+    if "reschedule" in modes:
+        key.update(scheduler.read_bytes())
     build_dir = destination / key.hexdigest()[:16]
     build_dir.mkdir(parents=True, exist_ok=True)
     binaries = {}
-    for mode in MODES:
+    for mode in modes:
         binary = build_dir / mode
         if not binary.is_file():
             with tempfile.TemporaryDirectory(dir=build_dir) as temp:
                 compiled = Path(temp) / mode
-                result = subprocess.run([*command, "-std=c++20", "-O3", str(source / (mode + ".cpp")),
+                file = scheduler if mode == "reschedule" else source / (mode + ".cpp")
+                result = subprocess.run([*command, "-std=c++20", "-O3", "-I", str(source), str(file),
                                          "-o", str(compiled)], capture_output=True, text=True, timeout=180)
                 if result.returncode:
                     raise ValueError(f"{mode} build failed: {result.stderr.strip()[-600:]}")
@@ -121,8 +125,8 @@ def cohort(args, puzzles, alternatives, recent, merged):
     return result, len(tight)
 
 
-def search_one(exe, puzzle, mode, parents, seed, seconds):
-    result = subprocess.run([str(exe.resolve())], input=encode(puzzle, mode, ROUNDS, seed, parents),
+def search_one(exe, puzzle, mode, parents, seed, seconds, rounds=ROUNDS):
+    result = subprocess.run([str(exe.resolve())], input=encode(puzzle, mode, rounds, seed, parents),
                             text=True, capture_output=True, timeout=seconds, check=True)
     words = result.stdout.split()
     if not words or not words[0].isdigit() or int(words[0]) * 4 + 1 != len(words):

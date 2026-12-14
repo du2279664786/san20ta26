@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -28,7 +29,10 @@ def call(args, *command):
         error = (result.stderr or result.stdout).strip().splitlines()
         last = error[-1] if error else f"Kaggle exited {result.returncode}"
         message = next((line for line in error if "429" in line or "Client Error" in line), last)
-        raise ValueError(message[:350])
+        # A failing CLI can print a signed download URL in its traceback.
+        if "ConnectionPool" in message or "url:" in message.lower():
+            raise ValueError("429 rate limit" if "429" in message else "connection failed")
+        raise ValueError(re.sub(r"https?://\S+", "[URL]", message)[:240])
     return result.stdout
 
 
@@ -61,13 +65,15 @@ def discover(args, sources, report):
     recent_limit = bounded(args.discover if args.discover_recent is None else args.discover_recent)
     score_limit = bounded(args.discover if args.discover_score is None else args.discover_score)
     notebook_groups = []
-    for sort, limit in (("dateRun", recent_limit), ("scoreAscending", score_limit)):
+    for sort, limit in (("scoreAscending", score_limit), ("dateRun", recent_limit)):
         if limit <= 0:
             continue
         try:
             rows = read_json(args, "kernels", "list", "--competition", COMPETITION,
                              "--sort-by", sort, "--page-size", str(limit))
             notebook_groups.append(rows[:limit])
+            report.append({"source": f"discover kernels {sort}", "status": "listed",
+                           "refs": [row.get("ref") for row in rows[:limit]]})
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report.append({"source": f"discover kernels {sort}", "error": str(error)})
     for group in notebook_groups:
@@ -88,7 +94,7 @@ def discover(args, sources, report):
 
     try:
         topics = read_json(args, "competitions", "topics", "list", COMPETITION, "--sort-by", "new")
-        for topic in topics[:min(dataset_limit, 5)]:
+        for topic in topics[:min(dataset_limit, 10)]:
             topic_id = str(topic["id"])
             result = read_json(args, "competitions", "topics", "show", COMPETITION, topic_id)
             sections = [result.get("topic", {}), *result.get("comments", [])]
@@ -185,8 +191,10 @@ def sync(args):
     sources = {tuple(line.split()): None for line in FIXED.read_text().splitlines()
                if line.strip() and not line.lstrip().startswith("#")}
     candidates, report = [], []
-    if args.discover:
-        discover(args, sources, report)
+    if args.discover or args.discover_recent or args.discover_score:
+        priority = {key: value for key, value in sources.items() if key[0] == "dataset"}
+        discover(args, priority, report)
+        sources = {**priority, **{key: value for key, value in sources.items() if key not in priority}}
     cache = args.cache
     blocked = False
     for (kind, ref), version in sources.items():
@@ -195,7 +203,13 @@ def sync(args):
         try:
             if blocked:
                 raise ValueError("download skipped after rate limit or missing CLI")
-            path, receipt, status = collect_source(args, kind, ref, version, cache)
+            try:
+                path, receipt, status = collect_source(args, kind, ref, version, cache)
+            except (ValueError, subprocess.TimeoutExpired) as error:
+                if not isinstance(error, subprocess.TimeoutExpired) and "connection failed" not in str(error):
+                    raise
+                time.sleep(2)
+                path, receipt, status = collect_source(args, kind, ref, version, cache)
             report.append({"source": source_id, "owner": receipt.get("owner"),
                            "version": receipt["version"], "licenses": receipt.get("licenses", []), "status": status})
         except (OSError, ValueError, subprocess.SubprocessError, zipfile.BadZipFile) as error:

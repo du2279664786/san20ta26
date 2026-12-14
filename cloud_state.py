@@ -67,7 +67,7 @@ def main():
     parser.add_argument("action", choices=("export", "restore"))
     parser.add_argument("directory", type=Path)
     parser.add_argument("--out", type=Path, default=Path(__file__).with_name("out"))
-    parser.add_argument("--track", choices=("public", "independent"), default="public")
+    parser.add_argument("--track", choices=("public", "independent", "assisted"), default="public")
     args = parser.parse_args()
     action = export_state if args.action == "export" else restore_state
     try:

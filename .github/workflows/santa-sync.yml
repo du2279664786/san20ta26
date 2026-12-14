@@ -2,11 +2,20 @@ name: Santa 2026 public refresh
 
 on:
   workflow_dispatch:
+    inputs:
+      submit:
+        description: Upload only if the verified candidate meets the public benchmark and beats Kaggle
+        type: boolean
+        default: true
   push:
     branches: [main]
     paths:
       - '.github/workflows/santa-sync.yml'
       - 'main.py'
+      - 'assisted.py'
+      - 'reschedule.cpp'
+      - 'submission.py'
+      - 'test_assisted.py'
       - 'search.py'
       - 'kaggle_sources.py'
       - 'cloud_state.py'
@@ -18,14 +27,14 @@ permissions:
   actions: read
 
 concurrency:
-  group: santa-public-refresh
+  group: santa-independent
   cancel-in-progress: false
 
 jobs:
   refresh:
     if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name != 'schedule' || vars.SANTA_SCHEDULE_ENABLED != 'false') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     defaults:
       run:
         shell: bash
@@ -74,38 +83,33 @@ jobs:
       - name: Install Kaggle CLI and run regression tests
         run: |
           python -m pip install 'kaggle==2.2.5' 'six==1.17.0'
-          python -B -m unittest -v test_pipeline test_submission
+          python -B -m unittest -v test_pipeline test_submission test_assisted
 
       - name: Restore the latest verified cloud checkpoint
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=santa-public-state&per_page=20" \
-            --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')"
-          if [ -n "$run_id" ]; then
-            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name santa-public-state \
-              --dir "$RUNNER_TEMP/santa-previous"
-            python -B cloud_state.py restore "$RUNNER_TEMP/santa-previous"
-          fi
+          for track in public assisted; do
+            name="santa-$track-state"
+            run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=20" \
+              --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | max_by(.created_at).workflow_run.id // empty')"
+            if [ -n "$run_id" ]; then
+              gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$name" \
+                --dir "$RUNNER_TEMP/previous-$track"
+              python -B cloud_state.py restore "$RUNNER_TEMP/previous-$track" --track "$track"
+            fi
+          done
 
-      - name: Refresh, optimize and verify the public pool
+      - name: Refresh and verify the public benchmark
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
         run: |
-          if [ -z "$KAGGLE_API_TOKEN" ]; then
-            echo '::error::Set the KAGGLE_API_TOKEN repository secret before running the refresh.'
-            exit 1
-          fi
-          probe=()
-          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
-            probe=(--cohort slack --limit 4)
-          fi
+          test -n "$KAGGLE_API_TOKEN"
           status=0
           sh ./run.sh --track public --sync --discover 10 --discover-recent 20 --discover-score 20 \
-            --baseline data/sample_submission.csv --experiment --seconds 30 --search-workers 2 \
-            --seed-batch "$GITHUB_RUN_NUMBER" "${probe[@]}" || status=$?
+            --baseline data/sample_submission.csv || status=$?
           if [ "$status" -eq 2 ]; then
-            echo '::warning::Some sources or searches failed. The verified pool and diagnostics will be saved.'
+            echo '::warning::Some sources failed. See coverage in Summary.'
           elif [ "$status" -ne 0 ]; then
             exit "$status"
           fi
@@ -117,4 +121,42 @@ jobs:
           name: santa-public-state
           path: ${{ runner.temp }}/santa-state/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 90
+
+      - name: Merge attributed sources, reschedule all puzzles and deepen the rotating sample
+        id: solve
+        run: |
+          probe=()
+          if [ "$GITHUB_EVENT_NAME" = push ]; then
+            probe=(--limit 4 --rounds 150)
+          fi
+          python -B assisted.py --batch "$GITHUB_RUN_NUMBER" "${probe[@]}"
+
+      - name: Check the account, submit a new best and verify scoring
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          AUTO_SUBMIT: ${{ (github.event_name == 'schedule' || inputs.submit == true) && vars.SANTA_ASSISTED_SUBMIT != 'false' }}
+        run: |
+          flag=--check-submit
+          if [ "$AUTO_SUBMIT" = true ]; then
+            flag=--submit
+          fi
+          python -B assisted.py "$flag"
+
+      - name: Preserve the attributed pool and journal even if Kaggle is unavailable
+        id: export
+        if: ${{ !cancelled() && steps.solve.outcome == 'success' }}
+        run: |
+          python -B cloud_state.py export "$RUNNER_TEMP/assisted" --track assisted
+          if [ -f out/assisted/decision.json ]; then
+            cp out/assisted/decision.json "$RUNNER_TEMP/assisted/"
+          fi
+
+      - name: Save the next assisted starting point
+        if: ${{ !cancelled() && steps.export.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: santa-assisted-state
+          path: ${{ runner.temp }}/assisted/
+          if-no-files-found: error
+          retention-days: 90

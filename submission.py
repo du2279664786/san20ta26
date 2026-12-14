@@ -1,4 +1,4 @@
-"""Submit a verified independent result if it improves on Kaggle."""
+"""Submit a verified result if it improves on Kaggle."""
 
 import json
 import re
@@ -46,7 +46,7 @@ def submission_day(row):
 
 def automatic_submissions_today(history, day):
     return sum(
-        str(row.get("description") or "").startswith("Santa independent ")
+        str(row.get("description") or "").startswith(("Santa independent ", "Santa assisted "))
         and status_of(row) != "error"
         and submission_day(row) == day
         for row in history
@@ -66,13 +66,19 @@ def public_score(row):
     return int(score)
 
 
-def consider_submission(args, output, csv_path, report):
+def consider_submission(args, output, csv_path, report, *, assisted=False):
     """Read the remote state first; only the explicit submit flag can upload."""
-    if report["track"] != "independent" or report["puzzles_sha256"] != OFFICIAL_PUZZLES_SHA256:
+    track = "assisted" if assisted else "independent"
+    if report["track"] != track or report["puzzles_sha256"] != OFFICIAL_PUZZLES_SHA256:
         raise ValueError("Submission requires the independent track and the official scored puzzles.csv.")
     sha = report["sha256"]
     score = report["final"]
-    message = f"Santa independent {score} sha256:{sha}"
+    message = f"Santa {track} {score} sha256:{sha}"
+    if assisted:
+        if not report.get("credits") or report["puzzles"] != 1000:
+            raise ValueError("Missing assisted provenance or coverage.")
+        authors = sorted({source.split("/")[0] for source in report["credits"]})
+        message += " via " + " + ".join(authors) + ", credits in run report"
     journal = output / "submissions.json"
     attempts = json.loads(journal.read_text()) if journal.is_file() else {}
     raw = call(args, "competitions", "submissions", COMPETITION,
@@ -91,7 +97,8 @@ def consider_submission(args, output, csv_path, report):
                 dirty = True
     if dirty and args.submit:
         save_journal(journal, attempts)
-    if sha in attempts or message in remote:
+    if sha in attempts or message in remote or any(
+            f"sha256:{sha}" in str(row.get("description")) for row in history):
         return {"status": "skipped", "reason": "candidate already attempted", "score": score}
     if len(history) >= HISTORY_LIMIT:
         return {"status": "skipped", "reason": "Kaggle history reached the listing limit", "score": score}
@@ -109,6 +116,13 @@ def consider_submission(args, output, csv_path, report):
     result = {"score": score, "kaggle_best": best, "sha256": sha}
     if best is not None and score >= best:
         return {**result, "status": "skipped", "reason": "score did not improve"}
+    if assisted:
+        if not report["fresh"] or report["benchmark"] is None:
+            return {**result, "status": "skipped", "reason": "missing fresh public benchmark"}
+        if score > report["benchmark"]:
+            return {**result, "status": "skipped", "reason": "behind verified public benchmark"}
+        if best is None:
+            return {**result, "status": "skipped", "reason": "no confirmed account score"}
     if automatic_submissions_today(history, utc_day()) >= DAILY_SUBMISSIONS:
         return {**result, "status": "skipped", "reason": "daily submission limit reached"}
 

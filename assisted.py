@@ -1,0 +1,302 @@
+"""Build an attributed candidate independently of the discovery pool's program contents."""
+import argparse
+import csv
+import io
+import json
+import os
+import subprocess
+import tempfile
+import time
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import main
+import search
+from main import elf, machine, ROOT, HANSEN, OFFICIAL_PUZZLES_SHA256
+from submission import consider_submission, public_score, status_of
+from kaggle_sources import call, COMPETITION
+
+SOURCES = {
+    "ishankarnick/santa-2026-frontier-programs": ("apache-2.0", "submission.csv"),
+    "alexchilton/santa-2026-rudolph-programs": ("cc0-1.0", "rudolph_programs.csv"),
+}
+
+
+def load_source(cache, ref, puzzles):
+    license_id, filename = SOURCES[ref]
+    folder = (cache / "dataset" / ref / "latest").resolve(strict=True)
+    receipt = json.loads((folder / "source.json").read_text())
+    version = str(receipt["version"])
+    if (not version.isdigit() or receipt["owner"] != ref.split("/")[0]
+            or [v.lower() for v in receipt["licenses"]] != [license_id]):
+        raise ValueError(f"Unverified version or license for {ref}")
+    archive = folder / (ref.split("/")[1] + ".zip")
+    source = f"{ref}/versions/{version}"
+    credit = {"license": license_id, "url": "https://www.kaggle.com/datasets/" + source,
+              "archive_sha256": elf.sha256(archive)}
+    with zipfile.ZipFile(archive) as z:
+        def read(name, size):
+            if z.getinfo(name).file_size > size:
+                raise ValueError(f"Oversized member {name}")
+            return z.read(name)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / filename
+            path.write_bytes(read(filename, 8_000_000))
+            programs = elf.read_submission(path)
+            credit["sha256"] = elf.sha256(path)
+            credit["score"] = elf.score(list(puzzles.values()), programs)
+        if ref.startswith("ishankarnick/"):
+            credit["notice"] = read("CREDITS.md", 100_000).decode("utf-8-sig")
+            rows = list(csv.DictReader(io.StringIO(read("sources.csv", 500_000).decode("utf-8-sig"))))
+            authors = {r["id"]: r["source"] for r in rows}
+            if (not credit["notice"].strip() or len(rows) != len(programs) or authors.keys() != programs.keys()
+                    or any(not r["source"].strip() or int(r["instructions"]) != len(programs[r["id"]]) for r in rows)):
+                raise ValueError("Invalid per-puzzle credits")
+            credit["authors"] = authors
+    return source, credit, programs
+
+
+def benchmark(public, puzzles):
+    report = json.loads((public / "report.json").read_text())
+    path = public / "submission.csv"
+    if (report["track"] != "public" or report["puzzles_sha256"] != OFFICIAL_PUZZLES_SHA256
+            or report["sha256"] != elf.sha256(path)
+            or elf.score(list(puzzles.values()), elf.read_submission(path)) != report["final"]):
+        raise ValueError("Wrong public checkpoint")
+    rows = report["sync"]
+    refs = next((r["refs"] for r in rows if r["source"] == "discover kernels scoreAscending" and "refs" in r), [])
+    current = {r["source"] for r in rows if r.get("status") in ("downloaded", "cached")}
+    hits = sum(f"kernel:{ref}" in current for ref in set(refs))
+    files = report["inputs"].get("verified_files", [])
+    scores = [f["score"] for f in files if f["score"] is not None]
+    verified = {f["source"]: f["score"] for f in files if f["score"] is not None}
+    for label, original in report["inputs"].get("duplicates", {}).items():
+        if original in verified:
+            verified[label] = verified[original]
+    notebook_scores = {}
+    for name in refs:
+        found = [v for label, v in verified.items() if label.startswith(("kernel:"+name+"@", "kernel:"+name+"/"))
+                 and "kernel:"+name in current]
+        if found:
+            notebook_scores[name] = min(found)
+    if scores and report["final"] > min(scores):
+        raise ValueError("Public fusion regressed against a verified input")
+    return report, {"listed": len(refs), "downloaded": hits,
+                    "source_errors": sum("error" in r for r in rows),
+                    "full_files": len(scores), "best_file": min(scores, default=None),
+                    "top_scores": notebook_scores}
+
+
+def plan(puzzles, best, alternatives, changed, visits, batch, limit):
+    # Reserve half the budget for the least visited puzzles. Spend the rest
+    # on new records, alternative graphs and large gaps over the simple bound.
+    slack = {k: len(p[0]) - search.lower_bound(puzzles[k]) for k, p in best.items()}
+    eligible = [k for k in best if slack[k] > 0]
+    tie = {k: main.digest([batch, k]) for k in eligible}
+    priority = sorted(eligible, key=lambda k: (k not in changed, not alternatives.get(k),
+                                                visits.get(k, 0), -slack[k], tie[k]))
+    coverage = sorted(eligible, key=lambda k: (visits.get(k, 0), tie[k]))
+    return list(dict.fromkeys(priority[:limit//2] + coverage))[:limit]
+
+
+def optimize(args, puzzles, best, alternatives, changed, visits):
+    modes = ("reschedule", "anneal_seeded", "incremental")
+    binaries = search.build(HANSEN, args.out / "bin", modes)
+    hashes = {m: elf.sha256(path) for m, path in binaries.items()}
+    stats = {}
+    def phase(mode, keys, rounds, batch):
+        stats[mode] = {"tested": len(keys), "saved": 0, "timeouts": 0, "rounds": rounds}
+        def worker(key):
+            seed = (batch * 1009 + int(key[-4:])) % 2**32
+            parents = [best[key]]
+            if mode != "incremental":
+                parents += alternatives.get(key, [])
+            tapes = [p[0] for p in parents]
+            try:
+                result = search.search_one(binaries[mode], puzzles[key], mode, tapes, seed, 40, rounds)
+            except subprocess.TimeoutExpired:
+                return key, None
+            if len(result) >= len(tapes[0]):
+                return key, ()
+            return key, (result, {"source": mode, "binary_sha256": hashes[mode],
+                                  "seed": seed, "rounds": rounds,
+                                  "parent_sha256": [main.digest(p) for p in tapes],
+                                  "parent_sources": [p[1] for p in parents]})
+        with ThreadPoolExecutor(max_workers=args.workers) as pool:
+            for key, win in pool.map(worker, keys):
+                if win is None:
+                    stats[mode]["timeouts"] += 1
+                elif win:
+                    stats[mode]["saved"] += len(best[key][0]) - len(win[0])
+                    main.offer(key, *win, puzzles, best, alternatives)
+        print(mode, stats[mode], flush=True)
+    phase("reschedule", sorted(puzzles), 1500000, args.batch)
+    keys = plan(puzzles, best, alternatives, changed, visits, args.batch, args.limit)
+    phase("anneal_seeded", keys, args.rounds, args.batch)
+    phase("incremental", keys, args.rounds, args.batch + 100000)
+    for key in keys:
+        visits[key] = visits.get(key, 0) + 1
+    return {"stats": stats, "deep_ids": keys, "binary_sha256": hashes}
+
+
+def build(args, output):
+    public = args.out / "public/latest"
+    puzzles_path = ROOT / "data/puzzles.csv"
+    if elf.sha256(puzzles_path) != OFFICIAL_PUZZLES_SHA256:
+        raise ValueError("Expected official data")
+    puzzles = {p.id: p for p in elf.read_puzzles(puzzles_path)}
+    ref, coverage = benchmark(public, puzzles)
+    best, alternatives, credits, visits = {}, {}, {}, {}
+    latest = output / "latest"
+    if latest.exists():
+        prev = json.loads((latest / "report.json").read_text())
+        path = latest / "submission.csv"
+        if (prev["track"] != "assisted" or prev["sha256"] != elf.sha256(path)
+                or prev["puzzles_sha256"] != OFFICIAL_PUZZLES_SHA256):
+            raise ValueError("Invalid assisted checkpoint")
+        programs = elf.read_submission(path)
+        if elf.score(list(puzzles.values()), programs) != prev["final"]:
+            raise ValueError("Invalid previous score")
+        best = {k: (p, prev["origins"][k]) for k, p in programs.items()}
+        credits, visits = prev["credits"], prev["visits"]
+        for key, rows in json.loads((latest / "alternatives.json").read_text()).items():
+            for tape, origin in rows:
+                tape = tuple(map(tuple, tape))
+                elf.check(puzzles[key], tape)
+                main.offer(key, tape, origin, puzzles, best, alternatives)
+    prior = main.lengths(best)
+    loaded = []
+    for name in SOURCES:
+        if not any(r["source"] == "dataset:" + name and r.get("status") in ("downloaded", "cached")
+                   for r in ref["sync"]):
+            print("::warning::Unavailable reviewed source " + name)
+            continue
+        source, credit, programs = load_source(args.cache, name, puzzles)
+        if not any(r["source"] == "dataset:" + name and r.get("status") in ("downloaded", "cached")
+                   and str(r["version"]) == source.split("/")[-1] for r in ref["sync"]):
+            raise ValueError(f"Source not refreshed: {name}")
+        if source in credits and credits[source]["sha256"] != credit["sha256"]:
+            raise ValueError(f"Changed version contents: {source}")
+        credits[source] = credit
+        loaded.append(source)
+        for key, tape in programs.items():
+            main.offer(key, tape, {"source": source}, puzzles, best, alternatives)
+    if not loaded:
+        raise ValueError("No refreshed reviewed dataset. Retain the last checkpoint.")
+    merged = main.lengths(best)
+    changed = {k for k in prior if merged[k] < prior[k]}
+    experiment = optimize(args, puzzles, best, alternatives, changed, visits)
+    final = main.lengths(best)
+    if any(final[k] > v for k,v in prior.items()) or sum(final.values()) > min(credits[s]["score"] for s in loaded):
+        raise ValueError("Regression in assisted pool")
+    stage = Path(tempfile.mkdtemp(prefix="run-", dir=output))
+    path = stage / "submission.csv"
+    score = elf.write_submission(path, list(puzzles.values()), {k: v[0] for k,v in best.items()})
+    if score != machine.score(machine.load_puzzles(puzzles_path), machine.load_programs(path)):
+        raise ValueError("Two verifiers disagree")
+    before = sum(prior.values()) if prior else None
+    report = {"track": "assisted", "puzzles": len(puzzles), "puzzles_sha256": elf.sha256(puzzles_path),
+              "sha256": elf.sha256(path), "before": before, "merged": sum(merged.values()), "final": score,
+              "search_gain": sum(merged.values())-score, "benchmark": ref["final"], "coverage": coverage,
+              "fresh": bool(coverage["top_scores"]),
+              "built_at": time.time(), "current_sources": loaded, "credits": credits, "visits": visits, "experiment": experiment,
+              "origins": {k:v[1] for k,v in best.items()}, "batch": args.batch,
+              "code_sha256": {**main.CODE_HASHES, "assisted.py": elf.sha256(__file__),
+                              "reschedule.cpp": elf.sha256(ROOT / "reschedule.cpp")}}
+    (stage / "report.json").write_text(json.dumps(report, indent=2))
+    (stage / "alternatives.json").write_text(json.dumps(alternatives))
+    main.publish_latest(stage.with_suffix(".link"), stage, latest)
+    return report
+
+
+def summary(lines):
+    body = "\n".join(lines) + "\n"
+    print(body, flush=True)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf8") as stream:
+            stream.write(body)
+
+
+def describe(report):
+    coverage = report["coverage"]
+    nb = coverage["top_scores"]
+    better = sum(v < report["final"] for v in nb.values())
+    position = f"并列或单独第 {1+better} / {len(nb)+1}" if nb else "无完整样本，暂停上传"
+    return [
+        "### Santa 2026 公开辅助路线",
+        f"- 高分列表 {coverage['listed']} 个，取得 CSV 的来源 {coverage['downloaded']} 个，"
+        f"全渠道可覆盖 1000 题的不同文件 {coverage['full_files']} 份，来源异常 {coverage['source_errors']} 个。",
+        f"- 本轮高分 Notebook 中能完整复验 {len(nb)} 份，候选加入样本后 {position}。",
+        f"- 本轮完整文件最佳 {coverage['best_file']}，公开逐题融合及历史最佳 {report['benchmark']}。",
+        f"- 有来源记录的候选，上轮 {report['before']}，本轮融合 {report['merged']}，搜索后 {report['final']}。"
+        f" 相对公开基准 {report['final'] - report['benchmark']:+d} 步（越低越好）。",
+        f"- 深搜累计覆盖 {len(report['visits'])}/1000 题。逐题来源与搜索记录见 report.json。",
+    ]
+
+
+def confirm(args, decision):
+    for delay in (3, 7, 15, 30, 45):
+        time.sleep(delay)
+        rows = json.loads(call(args, "competitions", "submissions", COMPETITION,
+                               "--page-size", "20", "--format", "json", "-q"))
+        for row in rows:
+            if f"sha256:{decision['sha256']}" not in str(row.get("description")):
+                continue
+            decision["ref"] = row.get("ref")
+            if status_of(row) == "error":
+                decision.update(status="scoring_error")
+                return
+            if public_score(row) is not None:
+                decision.update(status="scored", actual=public_score(row))
+                return
+    decision["status"] = "accepted_pending"
+
+
+def decide(args, output, report):
+    path = output / "latest/submission.csv"
+    if time.time() - report["built_at"] > 7200 or report["built_at"] > time.time() + 60:
+        raise ValueError("Refresh the benchmark before submission")
+    puzzles = ROOT / "data/puzzles.csv"
+    if (elf.sha256(puzzles) != OFFICIAL_PUZZLES_SHA256 or elf.sha256(path) != report["sha256"]
+            or elf.score(elf.read_puzzles(puzzles), elf.read_submission(path)) != report["final"]
+            or machine.score(machine.load_puzzles(puzzles), machine.load_programs(path)) != report["final"]):
+        raise ValueError("Assisted result failed re-verification")
+    decision = consider_submission(args, output, path, report, assisted=True)
+    if decision["status"] == "accepted":
+        confirm(args, decision)
+    summary([f"- Kaggle 决策 `{decision['status']}`，原因 {decision.get('reason','—')}，"
+             f"账号提交前最佳 {decision.get('kaggle_best','—')}，提交编号 {decision.get('ref','—')}，"
+             f"实际得分 {decision.get('actual','—')}。"])
+    print(json.dumps({"kaggle_submission": decision}), flush=True)
+    (output / "decision.json").write_text(json.dumps(decision, indent=2))
+    if decision["status"] == "scoring_error" or decision.get("actual", report["final"]) != report["final"]:
+        raise ValueError("Kaggle score differs from local verification or scoring failed")
+
+
+def cli():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=ROOT / "out")
+    parser.add_argument("--cache", type=Path, default=ROOT / "downloads")
+    parser.add_argument("--batch", type=int, default=1)
+    parser.add_argument("--limit", type=int, default=40)
+    parser.add_argument("--rounds", type=int, default=1000)
+    parser.add_argument("--workers", type=int, default=2)
+    parser.add_argument("--kaggle", default=os.environ.get("SANTA_KAGGLE", "kaggle"))
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--submit", action="store_true")
+    group.add_argument("--check-submit", action="store_true")
+    args = parser.parse_args()
+    if min(args.limit, args.rounds, args.workers) < 1:
+        parser.error("Invalid search settings")
+    output = args.out / "assisted"
+    with main.file_lock(output / ".lock"):
+        if args.submit or args.check_submit:
+            report = json.loads((output / "latest/report.json").read_text())
+            decide(args, output, report)
+        else:
+            summary(describe(build(args, output)))
+
+
+if __name__ == "__main__":
+    cli()
