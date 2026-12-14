@@ -83,6 +83,33 @@ class UpgradeTest(unittest.TestCase):
             _,receipt,status=ks.collect_source(NS(),"kernel","a/b","2",self.path,{"version":"1"})
         self.assertEqual((receipt["version"],status),("2","downloaded"))
 
+    def test_known_dataset_without_lengths_is_reread(self):
+        csv = self.path / "in.csv"
+        csv.write_text("id,program\n")
+        sha = main.elf.sha256(csv)
+        notes = {"files": {}, "rejected": 0, "examples": [], "file_errors": []}
+        main.merge(csv, "dataset:a/b@1/x.csv", {}, {}, {}, notes,
+                   known={sha: {"sha256": sha, "source": "old", "puzzles": 0}})
+        self.assertEqual(notes["verified_files"][0]["lengths"], {})
+        self.assertNotIn("hash_hits", notes)
+
+    def test_unreviewed_dataset_without_lengths_is_downloaded(self):
+        def fake(args, *parts):
+            if parts[1] == "status":
+                return '{"currentVersionNumber": 2}'
+            if parts[1] == "metadata":
+                target = Path(parts[parts.index("-p") + 1])
+                (target / "dataset-metadata.json").write_text('{"licenses":[{"name":"CC0-1.0"}]}')
+                return ""
+            target = Path(parts[parts.index("-p") + 1])
+            (target / "result.csv").write_text("id,program\n")
+            return ""
+        with patch.object(ks, "call", side_effect=fake) as mocked:
+            _, receipt, status = ks.collect_source(
+                NS(), "dataset", "new/one", "2", self.path, {"version": "2", "verified": [{"sha256": "a"}]})
+        self.assertEqual((receipt["version"], status), ("2", "downloaded"))
+        self.assertIn("download", [call.args[2] for call in mocked.call_args_list])
+
     def test_hash_reuse_across_sources(self):
         csv=self.path/"in.csv"
         csv.write_text("id,program")
@@ -124,3 +151,80 @@ class UpgradeTest(unittest.TestCase):
         for mode,puzzle,tape in cases:
             result=search.search_one(binaries[mode],puzzle,mode,[tape],777,5,1000)
             self.assertLess(main.elf.check(puzzle,result),len(tape))
+
+    def test_same_parents_and_single_winner_with_partial_probes(self):
+        keys = [f"scored_{i:04d}" for i in range(1, 41)]
+        base = (("+", 0, 1, 2), ("+", 0, 0, 3))
+        best = {k: (base, {}) for k in keys}
+        args = NS(out=self.path, workers=1, batch=7, limit=40, rounds=100)
+        def solve(exe, puzzle, mode, parents, seed, seconds, rounds):
+            self.assertEqual((parents[0], seconds), (base, 40))
+            if mode == "recipes" and puzzle == keys[0]:
+                raise ValueError("bad tape")
+            if mode in ("anneal_seeded", "closure_pair"):
+                return base[:1]
+            return base
+        with patch.object(search, "build", return_value={m:Path(__file__) for m in
+                ("reschedule", "incremental", "anneal_seeded", "closure_pair", "recipes")}), \
+             patch.object(search, "search_one", side_effect=solve), patch.object(main, "offer"), \
+             patch.object(assisted, "plan", return_value=keys):
+            result = assisted.optimize(args, {k:k for k in keys}, best, {}, set(), {}, {"recipes": 1})
+        stats = result["stats"]
+        self.assertEqual((stats["anneal_seeded"]["saved"], stats["closure_pair"]["saved"]), (40, 0))
+        self.assertEqual((stats["closure_pair"]["tested"], stats["recipes"]["tested"]), (8, 40))
+        self.assertIn("bad tape", result["trials"][keys[0]]["recipes"]["error"])
+        self.assertEqual(len({t["seed"] for t in result["trials"][keys[0]].values()}), 1)
+
+    def test_backoff_keeps_verified_version_hits(self):
+        fixed = self.path / "fixed"
+        fixed.write_text("")
+        args = NS(cache=self.path, discover=1, discover_recent=0, discover_score=1)
+        def discover(args, sources, report):
+            sources.clear()
+            sources.update({("kernel","a/"+name):"1" for name in "abc"})
+        index = {"kernel:a/c": {"version":"1", "verified":[{"score":123}]}}
+        with patch.object(ks, "FIXED", fixed), patch.object(ks, "discover", discover), \
+             patch.object(ks, "call", side_effect=ValueError("429 rate limit")) as call, \
+             patch.object(ks.time, "sleep") as sleep:
+            _, rows = ks.sync(args, index)
+        sleep.assert_called_once_with(60)
+        self.assertEqual(call.call_count, 2)
+        self.assertEqual(rows[-1]["status"], "reused")
+        self.assertIn("skipped", rows[-2]["error"])
+
+    def test_non_program_notebook_is_not_a_valid_score(self):
+        row = dict(source="kernel:a/b", version="v", status="review")
+        index = frontier_cache.snapshot({}, [row], {"file_errors":[]}, {}, {}, {}, {})["source_index"]
+        self.assertEqual(index["kernel:a/b"]["verified"], [])
+        self.assertEqual(index["kernel:a/b"]["status"], "review")
+
+    def test_topics_isolate_bad_response(self):
+        args=NS(discover=1, discover_score=0, discover_recent=0, discussion_limit=20)
+        report=[]
+        with patch.object(ks,"read_json",side_effect=[[],[{"id":1},{"id":2}],ValueError("invalid"),{}]) as read:
+            ks.discover(args,{},report)
+        self.assertNotIn("--page-size", read.call_args_list[1].args)
+        self.assertEqual(read.call_count, 4)
+        self.assertEqual(report[-1]["source"], "discussion 1")
+
+    def test_concurrent_improvements_survive_in_both_directions(self):
+        path = self.path / "puzzles.csv"
+        path.write_text('id,starting_values,targets,value_limit,registers\n'
+                        'a,"[2,3]",[6],20,48\nb,"[2,3]",[6],20,48\n')
+        digest = main.elf.sha256(path)
+        short = (("+",1,1,2),)
+        long = (("+",0,0,2),("+",2,0,3))
+        local = self.path / "independent"
+        for name, tapes in [("old",(short,long)), ("other",(long,short))]:
+            folder = local / name
+            folder.mkdir(parents=True)
+            csv = folder / "submission.csv"
+            main.elf.write_submission(csv, main.elf.read_puzzles(path), dict(zip("ab", tapes)))
+            (folder / "alternatives.json").write_text("{}")
+            (folder / "report.json").write_text(json.dumps(dict(track="independent", final=3,
+                puzzles_sha256=digest, sha256=main.elf.sha256(csv), origins={k:{"source":name} for k in "ab"})))
+        (local / "latest").symlink_to("old",target_is_directory=True)
+        with patch.object(sub,"OFFICIAL_PUZZLES_SHA256",digest):
+            merged=cloud_state.reconcile(self.path,local/"other",path)
+        self.assertEqual(merged["final"],2)
+        self.assertEqual(merged["origins"]["b"]["source"],"other")

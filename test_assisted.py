@@ -45,6 +45,34 @@ class AssistedTest(unittest.TestCase):
         with patch("submission.call", return_value=json.dumps([{"description":"old sha256:"+"a"*64}])):
             self.assertIn("already", self.check(True)["reason"])
 
+    def test_unproven_searches_stay_on_a_probe(self):
+        keys = [f"{i:04d}" for i in range(40)]
+        self.assertEqual(len(assisted.arm_keys("closure_pair", keys, {})), 8)
+        self.assertEqual(len(assisted.arm_keys("recipes", keys, {"recipes": 0})), 8)
+        self.assertEqual(assisted.arm_keys("anneal_seeded", keys, {}), keys)
+        self.assertEqual(assisted.arm_keys("closure_pair", keys, {"closure_pair": 2}), keys)
+
+    def test_week_savings_expire(self):
+        now = 1_000_000
+        events = [{"at": now - 8 * 86400, "saved": {"closure_pair": 3}},
+                  {"at": now - 86400, "saved": {"recipes": 1}}]
+        self.assertEqual(assisted.week_saved(events, now), {"recipes": 1})
+
+    def test_admission_lists_only_shorter_licensed_datasets(self):
+        reviewed = "ishankarnick/santa-2026-frontier-programs"
+        report = {"source_index": {
+            "dataset:new/one": {"version": "3", "licenses": ["CC0-1.0"], "verified": [
+                {"source": "dataset:new/one@3/best.csv", "lengths": {"a": 4, "b": 9}, "puzzles": 2}]},
+            "dataset:" + reviewed: {"version": "9", "licenses": ["apache-2.0"], "verified": [
+                {"source": f"dataset:{reviewed}@9/submission.csv", "lengths": {"a": 1}, "puzzles": 1}]},
+            "dataset:other/two": {"version": "1", "licenses": ["Apache 2.0"], "verified": [
+                {"source": "dataset:other/two@1/a.csv", "lengths": {"a": 1}, "puzzles": 1}]},
+        }}
+        queued = assisted.admission_candidates(report, {"a": 5, "b": 9}, assisted.SOURCES, None, None)
+        self.assertEqual([item["ref"] for item in queued], ["new/one"])
+        self.assertEqual(queued[0]["files"][0]["steps"], 1)
+        self.assertEqual(queued[0]["status"], "awaiting review")
+
     def test_scheduled_windows_rotate(self):
         keys = list("abcdef")
         puzzles = {k:SimpleNamespace(seeds=(1,), targets=(2,)) for k in keys}

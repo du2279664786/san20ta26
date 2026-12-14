@@ -54,12 +54,18 @@ def snapshot(index, rows, notes, previous, before, merged, best):
         source, version = row["source"], row.get("version")
         if "error" in row:
             failures[source] += 1
-        if not version or row.get("status") not in ("downloaded", "cached", "reused"):
+        if not version or row.get("status") not in ("downloaded", "cached", "reused", "review"):
             continue
         prefix = f"{source}@{version}/"
         files = [f for name, f in by_label.items() if name.startswith(prefix)]
-        if files and not any(msg[0].startswith(prefix) for msg in notes["file_errors"]):
+        if any(msg[0].startswith(prefix) for msg in notes["file_errors"]):
+            failures[source] += 1
+            continue
+        if files:
             index[source] = {**row, "verified": files, "seen": now}
+        elif source.startswith("kernel:"):
+            index[source] = {"source": source, "version": version, "verified": [],
+                             "status": "review", "seen": now}
     if gains or failures:
         events.append({"at": now, "saved": dict(gains), "errors": dict(failures)})
     totals = {}

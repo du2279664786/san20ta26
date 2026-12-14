@@ -108,21 +108,26 @@ def discover(args, sources, report):
         if not count:
             return
         topics = read_json(args, "competitions", "topics", "list", COMPETITION,
-                           "--sort-by", "new", "--page-size", str(count))
+                           "--sort-by", "new", "-q")
         for topic in topics[:count]:
-            topic_id = str(topic["id"])
-            result = read_json(args, "competitions", "topics", "show", COMPETITION, topic_id)
-            sections = [result.get("topic", {}), *result.get("comments", [])]
-            for section in sections:
-                for link, kind in candidate_links(section.get("content") or ""):
-                    if kind in {"dataset", "notebook"}:
-                        ref = "/".join(urlsplit(link).path.split("/")[2:4])
-                        if REF.fullmatch(ref):
-                            sources.setdefault(("kernel" if kind == "notebook" else kind, ref), None)
-                    elif kind in {"github", "csv"}:
-                        entry = {"source": link, "topic": topic_id, "status": "review"}
-                        if entry not in report:
-                            report.append(entry)
+            try:
+                topic_id = str(topic["id"])
+                result = read_json(args, "competitions", "topics", "show", COMPETITION, topic_id)
+                sections = [result.get("topic", {}), *result.get("comments", [])]
+                for section in sections:
+                    for link, kind in candidate_links(section.get("content") or ""):
+                        if kind in {"dataset", "notebook"}:
+                            ref = "/".join(urlsplit(link).path.split("/")[2:4])
+                            if REF.fullmatch(ref):
+                                sources.setdefault(("kernel" if kind == "notebook" else kind, ref), None)
+                        elif kind in {"github", "csv"}:
+                            entry = {"source": link, "topic": topic_id, "status": "review"}
+                            if entry not in report:
+                                report.append(entry)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                report.append({"source": f"discussion {topic.get('id', '?')}", "error": str(error)})
+                if "429" in str(error):
+                    break
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         report.append({"source": "discover discussion", "error": str(error)})
 
@@ -151,6 +156,10 @@ def archive_csvs(stage):
                 yield path, f"{package.name}/{name}"
 
 
+def has_lengths(previous):
+    return any(isinstance(item, dict) and item.get("lengths") for item in previous.get("verified", []))
+
+
 def collect_source(args, kind, ref, version, cache, previous=None):
     directory = cache / kind / Path(ref)
     directory.mkdir(parents=True, exist_ok=True)
@@ -158,7 +167,7 @@ def collect_source(args, kind, ref, version, cache, previous=None):
     download_ref = ref
     if kind == "dataset":
         if (getattr(args, "light", False) and ref not in REVIEWED and version
-                and previous and previous.get("listed_at") == version):
+                and previous and has_lengths(previous) and previous.get("listed_at") == version):
             return None, previous, "reused"
         try:
             output = call(args, "datasets", "status", ref, "--format", "json(current_version_number)")
@@ -172,15 +181,18 @@ def collect_source(args, kind, ref, version, cache, previous=None):
                 raise
     # Report entries are only reused alongside the verified, cumulative pool.
     # A missing version, changed validator or lost assisted checkpoint forces a fetch.
-    if version and previous and previous["version"] == version:
-        if kind == "dataset" and ref in REVIEWED:
-            with tempfile.TemporaryDirectory() as temp:
-                call(args, "datasets", "metadata", ref, "-p", temp)
-                info = json.loads((Path(temp) / "dataset-metadata.json").read_text())
-                names = [x["name"].lower() for x in info.get("info", info).get("licenses", [])]
-                if names != [REVIEWED[ref]["license"]]:
-                    raise ValueError("Reviewed dataset license changed")
-        return None, previous, "reused"
+    if version and previous and str(previous["version"]) == str(version):
+        # Unreviewed datasets need per-puzzle lengths before a later runner can
+        # compare them without downloading the archive again.
+        if not (kind == "dataset" and ref not in REVIEWED and not has_lengths(previous)):
+            if kind == "dataset" and ref in REVIEWED:
+                with tempfile.TemporaryDirectory() as temp:
+                    call(args, "datasets", "metadata", ref, "-p", temp)
+                    info = json.loads((Path(temp) / "dataset-metadata.json").read_text())
+                    names = [x["name"].lower() for x in info.get("info", info).get("licenses", [])]
+                    if names != [REVIEWED[ref]["license"]]:
+                        raise ValueError("Reviewed dataset license changed")
+            return None, previous, "reused"
     if current.exists() and version and not (kind == "dataset" and ref in REVIEWED):
         snapshot = current.resolve()
         previous = json.loads((snapshot / "source.json").read_text())
@@ -233,19 +245,34 @@ def sync(args, index=None):
                    if v or (k[0] == "dataset" and k[1] in REVIEWED)}
     cache = args.cache
     blocked = False
+    backed_off = False
     for (kind, ref), version in sources.items():
         source_id = f"{kind}:{ref}"
         receipt_path = cache / kind / Path(ref) / "latest"
         try:
-            if blocked:
+            previous = index.get(source_id)
+            same_kernel = (kind == "kernel" and version and previous
+                           and str(previous.get("version")) == str(version))
+            if same_kernel and previous.get("status") == "review":
+                if time.time() - previous["seen"] < 86400:
+                    report.append({"source": source_id, "version": version, "status": "review_cached"})
+                    continue
+                previous = None
+                same_kernel = False
+            if blocked and not same_kernel:
                 raise ValueError("download skipped after rate limit or missing CLI")
             try:
-                path, receipt, status = collect_source(args, kind, ref, version, cache, index.get(source_id))
+                path, receipt, status = collect_source(args, kind, ref, version, cache, previous)
             except (ValueError, subprocess.TimeoutExpired) as error:
-                if not isinstance(error, subprocess.TimeoutExpired) and "connection failed" not in str(error):
+                if "429" in str(error) and not backed_off:
+                    backed_off = True
+                    report.append({"source": source_id, "status": "backoff", "seconds": 60})
+                    time.sleep(60)
+                elif isinstance(error, subprocess.TimeoutExpired) or "connection failed" in str(error):
+                    time.sleep(2)
+                else:
                     raise
-                time.sleep(2)
-                path, receipt, status = collect_source(args, kind, ref, version, cache, index.get(source_id))
+                path, receipt, status = collect_source(args, kind, ref, version, cache, previous)
             report.append({"source": source_id, "owner": receipt.get("owner"), "listed_at": version,
                            "version": receipt["version"], "licenses": receipt.get("licenses", []), "status": status})
             if status == "reused":
@@ -254,6 +281,7 @@ def sync(args, index=None):
             entry = {"source": source_id, "used_cache": receipt_path.exists()}
             if isinstance(error, NoCSVOutputs):
                 entry["status"] = "review"
+                entry["version"] = version
                 entry["reason"] = str(error)
             else:
                 entry["error"] = str(error)

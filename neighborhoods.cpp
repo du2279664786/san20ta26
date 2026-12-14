@@ -41,17 +41,29 @@
             return out;
         };
         for (Value cut : live) {
-            if (fixed.count(cut) || users[cut].size() != 2) continue;
-            Value a = *users[cut].begin(), b = *users[cut].rbegin();
-            auto left = replacements(a, cut), right = replacements(b, cut);
-            auto ra = g.at(a), rb = g.at(b);
-            for (auto x : left) for (auto y : right) {
-                g[a] = x;
-                g[b] = y;
-                if (accept() || budget <= 0) return best;
+            if (fixed.count(cut) || users[cut].size() < 2) continue;
+            std::vector<Value> deps(users[cut].begin(), users[cut].end());
+            std::shuffle(deps.begin(), deps.end(), rng);
+            // Two users keep the original pair. A wider node tries a few pairs
+            // instead of being skipped, and the shared round budget still stops the scan.
+            size_t pair_limit = deps.size() == 2 ? 1 : 8;
+            size_t tried = 0;
+            for (size_t i = 0; i < deps.size() && tried < pair_limit; ++i) {
+                for (size_t j = i + 1; j < deps.size() && tried < pair_limit; ++j) {
+                    ++tried;
+                    Value a = deps[i], b = deps[j];
+                    auto left = replacements(a, cut), right = replacements(b, cut);
+                    auto ra = g.at(a), rb = g.at(b);
+                    for (auto x : left) for (auto y : right) {
+                        g[a] = x;
+                        g[b] = y;
+                        if (accept() || budget <= 0) return best;
+                    }
+                    g[a] = ra;
+                    g[b] = rb;
+                    if (budget <= 0) return best;
+                }
             }
-            g[a] = ra;
-            g[b] = rb;
         }
 #else
         // Enumerate one-step new helpers. Join inverse expressions for live

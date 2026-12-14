@@ -28,11 +28,13 @@ permissions:
   actions: read
 
 concurrency:
-  group: ${{ github.event_name == 'push' && 'santa-independent-validation' || 'santa-independent' }}
+  group: ${{ github.event_name == 'push' && 'santa-independent-validation' || 'santa-wang' }}
   cancel-in-progress: false
 
 jobs:
   search:
+    outputs:
+      submit_ready: ${{ steps.optimize.outputs.submit_ready }}
     if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name != 'schedule' || vars.SANTA_WANG_ENABLED != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 160
@@ -139,18 +141,6 @@ jobs:
             echo 'submit_ready=true' >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Submit the verified independent result if it improves
-        if: ${{ steps.optimize.outputs.submit_ready == 'true' }}
-        env:
-          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-          AUTO_SUBMIT: ${{ github.event_name == 'schedule' || inputs.submit == true }}
-        run: |
-          flag=--check-submit
-          if [ "$AUTO_SUBMIT" = "true" ]; then
-            flag=--submit
-          fi
-          python -B main.py --track independent "$flag" --saved-result
-
       - name: Export the independent checkpoint
         id: export
         if: ${{ !cancelled() && steps.optimize.outcome == 'success' }}
@@ -160,7 +150,93 @@ jobs:
         if: ${{ !cancelled() && steps.export.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: ${{ github.event_name == 'push' && 'santa-independent-validation-state' || 'santa-independent-verified-state' }}
+          name: santa-independent-pending
           path: ${{ runner.temp }}/santa-independent/
+          if-no-files-found: error
+          retention-days: 2
+
+  submit:
+    needs: search
+    if: ${{ !cancelled() && needs.search.result == 'success' }}
+    concurrency:
+      group: ${{ github.event_name == 'push' && 'santa-wang-preview' || 'santa-kaggle-submit' }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: project
+    env:
+      SANTA_TOOLS_DIR: ${{ github.workspace }}/tools
+    steps:
+      - name: Check out this project
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          path: project
+          persist-credentials: false
+
+      - name: Check out the Hansen reference
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          repository: Hansen0223/Santa_2026
+          ref: 2e607934293cea52e06ef035d7b3d34dfb79d9f4
+          path: tools/Santa_2026
+          persist-credentials: false
+
+      - name: Check out the independent verifier
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          repository: t-kabaya/santa-2026-codex-pipeline
+          ref: ba90132498d2e817b807c3c06e284b647e7b5c86
+          path: tools/santa-2026-codex-pipeline
+          persist-credentials: false
+
+      - name: Install Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.13'
+
+      - name: Install Kaggle CLI
+        run: python -m pip install 'kaggle==2.2.5' 'six==1.17.0'
+
+      - name: Restore this run and merge any concurrent independent improvements
+        id: restore
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name santa-independent-pending \
+            --dir "$RUNNER_TEMP/independent-in"
+          python -B cloud_state.py restore "$RUNNER_TEMP/independent-in" --track independent
+          latest="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=santa-independent-verified-state&per_page=20" \
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | max_by(.created_at).workflow_run.id // empty')"
+          if [ -n "$latest" ]; then
+            gh run download "$latest" --repo "$GITHUB_REPOSITORY" --name santa-independent-verified-state \
+              --dir "$RUNNER_TEMP/independent-latest"
+            python -B cloud_state.py reconcile "$RUNNER_TEMP/independent-latest" --track independent
+          fi
+
+      - name: Submit the verified independent result if it improves
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          AUTO_SUBMIT: ${{ needs.search.outputs.submit_ready == 'true' && (github.event_name == 'schedule' || inputs.submit == true) }}
+        run: |
+          flag=--check-submit
+          if [ "$AUTO_SUBMIT" = "true" ]; then
+            flag=--submit
+          fi
+          python -B main.py --track independent "$flag" --saved-result
+
+      - name: Save the journal after the upload decision
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        run: python -B cloud_state.py export "$RUNNER_TEMP/independent-submitted" --track independent
+
+      - name: Save the merged independent checkpoint with the journal included
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ github.event_name == 'push' && 'santa-independent-validation-state' || 'santa-independent-verified-state' }}
+          path: ${{ runner.temp }}/independent-submitted/
           if-no-files-found: error
           retention-days: 30

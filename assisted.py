@@ -19,6 +19,81 @@ from kaggle_sources import call, COMPETITION, REVIEWED
 
 SOURCES = REVIEWED
 ACTIVE = ("downloaded", "cached", "reused")
+PROBE = 8
+TRIAL = ("closure_pair", "recipes")
+ADMITTED_LICENSES = ("apache-2.0", "cc0-1.0")
+
+
+def week_saved(events, now):
+    total = {}
+    for event in events:
+        if event["at"] < now - 7 * 86400:
+            continue
+        for mode, saved in event.get("saved", {}).items():
+            total[mode] = total.get(mode, 0) + saved
+    return total
+
+
+def arm_keys(mode, keys, week):
+    """Keep an unproven rewrite on a short probe. Wang always takes the full sample."""
+    if mode in TRIAL and week.get(mode, 0) <= 0:
+        return keys[:PROBE]
+    return list(keys)
+
+
+def admission_candidates(report, lengths, reviewed, cache, previous):
+    """List licensed datasets that beat the candidate. Admission stays manual."""
+    remembered = {(item["ref"], str(item.get("version"))): item.get("credit_members", [])
+                  for item in previous or []}
+    current = {row["source"]: str(row.get("version")) for row in report.get("sync", [])
+               if row.get("status") in ACTIVE}
+    queued = []
+    for source, entry in report.get("source_index", {}).items():
+        if not source.startswith("dataset:"):
+            continue
+        ref = source.split(":", 1)[1]
+        if ref in reviewed or ("sync" in report and current.get(source) != str(entry.get("version"))):
+            continue
+        names = [str(name).lower() for name in entry.get("licenses") or []]
+        if len(names) != 1 or names[0] not in ADMITTED_LICENSES:
+            continue
+        files, improvements = [], {}
+        for item in entry.get("verified", []):
+            shorter = steps = 0
+            for key, size in (item.get("lengths") or {}).items():
+                if key in lengths and size < lengths[key]:
+                    improvements[key] = max(improvements.get(key, 0), lengths[key]-size)
+                    shorter += 1
+                    steps += lengths[key] - size
+            if not shorter:
+                continue
+            member = item["source"].split("@", 1)[-1]
+            filename = member.split("/", 1)[1] if "/" in member else member
+            files.append({"file": filename, "shorter": shorter, "steps": steps, "rows": item.get("puzzles")})
+        if not files:
+            continue
+        version = str(entry.get("version"))
+        credits = credit_members(cache, ref) or remembered.get((ref, version), [])
+        queued.append({"ref": ref, "version": version, "license": names[0], "files": files,
+                       "credit_members": credits, "shorter": len(improvements), "steps": sum(improvements.values()),
+                       "status": "awaiting review"})
+    queued.sort(key=lambda item: -item["steps"])
+    return queued
+
+
+def credit_members(cache, ref):
+    if cache is None:
+        return []
+    archive = cache / "dataset" / ref / "latest" / (ref.split("/")[1] + ".zip")
+    if not archive.is_file():
+        return []
+    try:
+        with zipfile.ZipFile(archive) as bundle:
+            names = [name for name in bundle.namelist()
+                     if "credit" in name.lower() or "notice" in name.lower() or name.lower().endswith("sources.csv")]
+    except zipfile.BadZipFile:
+        return []
+    return names[:8]
 
 
 def load_source(cache, ref, puzzles):
@@ -82,7 +157,9 @@ def benchmark(public, puzzles):
     if scores and report["final"] > min(scores):
         raise ValueError("Public fusion regressed against a verified input")
     recent = next((r["refs"] for r in rows if r["source"] == "discover kernels dateRun" and "refs" in r), [])
-    return report, {"listed": len(refs), "reused": report.get("reuse_count", 0),
+    return report, {"backoffs": sum(r.get("status") == "backoff" for r in rows),
+                    "skipped_downloads": sum(r.get("error", "").startswith("download skipped") for r in rows),
+                    "listed": len(refs), "reused": report.get("reuse_count", 0),
                     "hash_hits": report["inputs"].get("hash_hits", 0), "week": report.get("week", {}), "recent_unique": len(set(recent)-set(refs)), "downloaded": hits,
                     "source_errors": sum("error" in r for r in rows),
                     "full_files": len(scores), "best_file": min(scores, default=None),
@@ -101,8 +178,8 @@ def plan(puzzles, best, alternatives, changed, visits, batch, limit):
     return list(dict.fromkeys(priority[:limit//2] + coverage))[:limit]
 
 
-def optimize(args, puzzles, best, alternatives, changed, visits):
-    modes = ("reschedule", "anneal_seeded", "incremental", "closure_pair", "recipes")
+def optimize(args, puzzles, best, alternatives, changed, visits, week):
+    modes = ("reschedule", "anneal_seeded", "incremental", *TRIAL)
     binaries = search.build(HANSEN, args.out / "bin", modes)
     hashes = {k: elf.sha256(v) for k,v in binaries.items()}
     stats, trials = {}, {}
@@ -111,7 +188,8 @@ def optimize(args, puzzles, best, alternatives, changed, visits):
         # Freeze all parents until every arm has returned. Attribute ties once.
         winners = {}
         for mode in arms:
-            stat = stats[mode] = dict(tested=len(keys), saved=0, standalone=0, timeouts=0,
+            selected = arm_keys(mode, keys, week)
+            stat = stats[mode] = dict(tested=len(selected), failures=0, saved=0, standalone=0, timeouts=0,
                                      rounds=rounds, seconds_limit=40, solver_seconds=0)
             def worker(key):
                 seed = (args.batch * 1009 + int(key[-4:])) % 2**32
@@ -123,29 +201,34 @@ def optimize(args, puzzles, best, alternatives, changed, visits):
                 try:
                     result = search.search_one(binaries[mode], puzzles[key], mode, tapes, seed, 40, rounds)
                 except subprocess.TimeoutExpired:
-                    return key, None, time.monotonic()-start
+                    return key, None, time.monotonic()-start, "timeout"
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    return key, None, time.monotonic()-start, type(error).__name__ + ": " + str(error)[:160]
                 duration = time.monotonic()-start
                 if len(result) >= len(tapes[0]):
-                    return key, (), duration
+                    return key, (), duration, None
                 return key, (result, {"source": mode, "binary_sha256": hashes[mode],
                                       "seed": seed, "rounds": rounds,
                                       "parent_sha256": [main.digest(p) for p in tapes],
-                                      "parent_sources": [p[1] for p in parents]}), duration
+                                      "parent_sources": [p[1] for p in parents]}), duration, None
             with ThreadPoolExecutor(max_workers=args.workers) as pool:
-                for key, win, elapsed in pool.map(worker, keys):
+                for key, win, elapsed, error in pool.map(worker, selected):
                     stat["solver_seconds"] += elapsed
                     gain = len(best[key][0])-len(win[0]) if win else 0
-                    if mode != "reschedule":
-                        trials.setdefault(key, {})[mode] = dict(seconds=round(elapsed,4), gain=gain,
-                                                                 timeout=win is None)
-                    if win is None:
-                        stat["timeouts"] += 1
+                    trials.setdefault(key, {})[mode] = {
+                        "seconds": round(elapsed, 4), "gain": gain, "timeout": error == "timeout",
+                        "error": error, "seed": (args.batch * 1009 + int(key[-4:])) % 2**32,
+                        "baseline": len(best[key][0]), "saved": 0}
+                    if error:
+                        stat["timeouts" if error == "timeout" else "failures"] += 1
                     elif win:
                         stat["standalone"] += gain
                         if key not in winners or len(win[0]) < len(winners[key][0]):
                             winners[key] = win
         for key, (tape, origin) in winners.items():
-            stats[origin["source"]]["saved"] += len(best[key][0])-len(tape)
+            saved = len(best[key][0])-len(tape)
+            stats[origin["source"]]["saved"] += saved
+            trials[key][origin["source"]]["saved"] = saved
             main.offer(key, tape, origin, puzzles, best, alternatives)
         for mode in arms:
             print(mode, stats[mode], flush=True)
@@ -220,10 +303,17 @@ def build(args, output):
     contribution = {name: 0 for name in loaded}
     for key in changed:
         contribution[best[key][1]["source"]] += prior[key]-merged[key]
-    if getattr(args, "light", False) and prior:
+    now = time.time()
+    algo_events = [event for event in (prev.get("algo_events", []) if prior else [])
+                   if event["at"] >= now - 7 * 86400]
+    if getattr(args, "light", False) and prior and ref.get("light"):
         experiment = {"stats": {}, "deep_ids": [], "light": True}
     else:
-        experiment = optimize(args, puzzles, best, alternatives, changed, visits)
+        experiment = optimize(args, puzzles, best, alternatives, changed, visits, week_saved(algo_events, now))
+        gained = {mode: stat["saved"] for mode, stat in experiment["stats"].items()}
+        algo_events.append({"at": now, "saved": gained})
+    queued = admission_candidates(ref, main.lengths(best), SOURCES, args.cache,
+                                  prev.get("admission_candidates") if prior else None)
     final = main.lengths(best)
     if any(final[k] > v for k,v in prior.items()) or sum(final.values()) > min(credits[s]["score"] for s in loaded):
         raise ValueError("Regression in assisted pool")
@@ -234,7 +324,6 @@ def build(args, output):
         raise ValueError("Two verifiers disagree")
     before = sum(prior.values()) if prior else None
     # Keep the first provider of a new winning row, not every identical mirror.
-    now = time.time()
     events = [e for e in (prev.get("gain_events", []) if prior else []) if e["at"] >= now - 7*86400]
     if any(contribution.values()):
         events.append({"at": now, "saved": {k:v for k,v in contribution.items() if v}})
@@ -243,7 +332,8 @@ def build(args, output):
         for source, gain in event["saved"].items():
             refname = source.split("/versions/")[0]
             weekly[refname] = weekly.get(refname, 0) + gain
-    report = {"track": "assisted", "gain_events": events, "week_gain": weekly, "puzzles": len(puzzles), "puzzles_sha256": elf.sha256(puzzles_path),
+    report = {"track": "assisted", "gain_events": events, "algo_events": algo_events, "admission_candidates": queued,
+              "week_gain": weekly, "puzzles": len(puzzles), "puzzles_sha256": elf.sha256(puzzles_path),
               "sha256": elf.sha256(path), "before": before, "merged": sum(merged.values()), "final": score,
               "search_gain": sum(merged.values())-score, "benchmark": ref["final"], "coverage": coverage,
               "fresh": bool(coverage["top_scores"]), "source_gain": contribution,
@@ -282,12 +372,18 @@ def describe(report):
         f" 相对公开基准 {report['final'] - report['benchmark']:+d} 步（越低越好）。",
         f"- 近期去重补充 {coverage['recent_unique']} 个，复用 {coverage['reused']} 个来源，"
         f"另有 {coverage['hash_hits']} 个文件命中历史哈希。已核验数据集可用 {len(report['current_sources'])}/{len(SOURCES)}。",
+        f"- 限流退避 {coverage['backoffs']} 次，受限跳过 {coverage['skipped_downloads']} 个来源。",
         "- 本轮融合贡献 " + (", ".join(f"{name.split('/')[0]} {gain}" for name,gain in report["source_gain"].items() if gain) or "0"),
         "- 近七天参赛来源净贡献（步） " + (", ".join(f"{ref} {n}" for ref,n in report["week_gain"].items()) or "暂无"),
         "- 近七天公开来源净贡献（步） " + (", ".join(f"{name} {gain}" for name,gain in
             list(coverage["week"].get("saved", {}).items())[:5]) or "暂无"),
         "- 搜索去重净收益（步） " + (", ".join(f"{name} {stat['saved']}" for name,stat in
             report["experiment"]["stats"].items()) or "轻量同步"),
+        "- 深搜题数 " + (", ".join(f"{name} {stat['tested']}" for name,stat in report["experiment"]["stats"].items()
+            if name != "reschedule") or "轻量同步"),
+        "- 待审核数据集 " + (", ".join(
+            f"{item['ref']} {item['steps']}步" for item in report.get("admission_candidates", [])[:5]
+        ) or "暂无") + "。核对文件名和署名后再写入 reviewed_sources.json。",
         f"- 深搜累计覆盖 {len(report['visits'])}/1000 题。逐题来源与搜索记录见 report.json。",
     ]
 
@@ -384,6 +480,11 @@ def cli():
     output = args.out / "assisted"
     with main.file_lock(output / ".lock"):
         if args.submit or args.check_submit:
+            puzzles = ROOT / "data/puzzles.csv"
+            if not puzzles.exists():
+                from kaggle_sources import competition_data
+                args.puzzles = puzzles
+                competition_data(args)
             report = json.loads((output / "latest/report.json").read_text())
             decide(args, output, report)
         else:

@@ -43,9 +43,10 @@ def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None
         if file_hash in notes["files"]:
             notes.setdefault("duplicates", {})[label] = notes["files"][file_hash]
             return
-        if known and file_hash in known:
+        remembered = known.get(file_hash) if known else None
+        if remembered and (not label.startswith("dataset:") or remembered.get("lengths")):
             notes["files"][file_hash] = label
-            notes.setdefault("verified_files", []).append(dict(known[file_hash], source=label))
+            notes.setdefault("verified_files", []).append(dict(remembered, source=label))
             notes["hash_hits"] = notes.get("hash_hits", 0) + 1
             return
         with source.open(encoding="utf-8-sig", newline="") as stream:
@@ -78,10 +79,12 @@ def merge(source, label, puzzles, best, alternatives, notes, public_lengths=None
                 if public_lengths is not None:
                     public_lengths[key] = min(len(program), public_lengths.get(key, len(program)))
                 offer(key, program, {"source": label, "file_sha256": file_hash}, puzzles, best, alternatives)
-            notes.setdefault("verified_files", []).append({
+            record = {
                 "source": label, "sha256": file_hash, "puzzles": len(valid),
                 "score": sum(valid.values()) if len(valid) == len(puzzles) else None,
-            })
+            }
+            record["lengths"] = valid  # A dataset may mirror a Notebook byte for byte.
+            notes.setdefault("verified_files", []).append(record)
     except (csv.Error, UnicodeError, OSError) as error:
         notes["file_errors"].append([label, reader.line_num if reader else 0, str(error)])
 
@@ -244,6 +247,9 @@ def run(args, output, puzzles):
     before = prior or lengths(best)
     validator = digest([puzzle_hash, CODE_HASHES])
     index = frontier_cache.restore(state, args.out / "assisted/latest", validator) if args.sync else {}
+    if args.sync and args.light and (not index or not (args.out / "assisted/latest/report.json").is_file()):
+        args.light = False
+        args.discussion_limit = 20
     remote, sync_report = sync(args, index) if args.sync else ([], [])
     frontier_cache.replay(index, sync_report, notes)
     local = [(path, str(path)) for source in args.candidate
@@ -276,7 +282,7 @@ def run(args, output, puzzles):
         "public_input_puzzles": len(public_lengths) if public_lengths is not None else None,
         "public_input_score": sum(public_lengths.values())
         if public_lengths is not None and len(public_lengths) == len(puzzles) else None,
-        "sync": sync_report, "inputs": notes, "validator": validator, **cache_report,
+        "light": args.light, "sync": sync_report, "inputs": notes, "validator": validator, **cache_report,
         "public_input_scope": "new files only" if cache_report.get("reuse_count") or notes.get("hash_hits") else "all",
         "changes": [{"id": key, "before": before.get(key), "after_merge": merged[key],
                      "after_search": final[key], "source": best[key][1]}
@@ -377,7 +383,7 @@ def main():
         parser.error("Each --candidate path must exist.")
     if args.reference is not None and not args.reference.is_file():
         parser.error("--reference must be an existing CSV file.")
-    if not args.puzzles.exists() and (args.sync or args.bootstrap or args.profile != "quick"
+    if not args.puzzles.exists() and (args.saved_result or args.sync or args.bootstrap or args.profile != "quick"
                                       or args.hansen_only or args.experiment):
         from kaggle_sources import competition_data
 
