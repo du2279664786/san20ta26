@@ -85,8 +85,9 @@ def offer(key, program, origin, puzzles, best, alternatives):
         program, origin = previous
     winner = best[key][0]
     if len(program) > len(winner) + 5:
-        alternatives.pop(key, None)
-        return
+        if winner == previous[0]:
+            return
+        # A shorter winner can shrink the valid window for the saved alternatives.
     puzzle = puzzles[key]
     targets = set(puzzle.targets)
     shortlist = sorted([*alternatives.get(key, []), (program, origin)], key=lambda item: len(item[0]))
@@ -179,6 +180,20 @@ def publish_latest(pointer, stage, latest):
     pointer.replace(latest)
 
 
+def submit_saved_result(args, output, puzzles):
+    latest = output / "latest"
+    csv_path = latest / "submission.csv"
+    report = json.loads((latest / "report.json").read_text())
+    if report["sha256"] != elf.sha256(csv_path):
+        raise ValueError("The saved CSV does not match its report.")
+    score = elf.score(list(puzzles.values()), elf.read_submission(csv_path))
+    if score != report["final"] or machine.score(machine.load_puzzles(args.puzzles), machine.load_programs(csv_path)) != score:
+        raise ValueError("Independent verification disagrees with the saved result.")
+    decision = consider_submission(args, output, csv_path, report)
+    print(json.dumps({"kaggle_submission": decision}, ensure_ascii=False))
+    return 0
+
+
 def run(args, output, puzzles):
     latest = output / "latest"
     puzzle_hash = elf.sha256(args.puzzles)
@@ -201,12 +216,6 @@ def run(args, output, puzzles):
                     offer(key, program, origin, puzzles, best, alternatives)
                 except (KeyError, ValueError, TypeError):
                     raise ValueError(f"Invalid saved alternative for {key}") from None
-    for key, program in (args.reference_programs or {}).items():
-        offer(key, program, args.reference_origin, puzzles, best, alternatives)
-    if args.reference_programs and hansen_will_run(args) and len(best) == len(puzzles):
-        args.baseline.parent.mkdir(parents=True, exist_ok=True)
-        elf.write_submission(args.baseline, list(puzzles.values()),
-                             {key: value[0] for key, value in best.items()})
     prior = lengths(best)
     improve_with_hansen(args, latest)
     if args.hansen_only:
@@ -222,6 +231,8 @@ def run(args, output, puzzles):
     remote, sync_report = sync(args) if args.sync else ([], [])
     local = [(path, str(path)) for source in args.candidate
              for path in ([source] if source.is_file() else sorted(source.rglob("*.csv")))]
+    if args.track == "public" and args.reference is not None:
+        local.append((args.reference, str(args.reference)))
     public_lengths = {} if args.track == "public" else None
     for path, label in [*local, *remote]:
         merge(path, label, puzzles, best, alternatives, notes, public_lengths)
@@ -276,12 +287,9 @@ def run(args, output, puzzles):
                                                     "merge_gain", "search_gain", "sha256")}, ensure_ascii=False))
     print(latest / "submission.csv")
     print(latest / "report.json")
-    partial = any(entry.get("error") for entry in sync_report) or notes["file_errors"]
+    partial = any(entry.get("error") for entry in sync_report) or notes["file_errors"] or experiment.get("error")
     if args.submit or args.check_submit:
-        if args.reference_score is not None and report["final"] >= args.reference_score:
-            decision = {"status": "skipped", "reason": "did not beat the public programs",
-                        "score": report["final"], "public_score": args.reference_score}
-        elif partial:
+        if partial:
             decision = {"status": "skipped", "reason": "local run had errors"}
         else:
             decision = consider_submission(args, output, csv_path, report)
@@ -309,25 +317,33 @@ def main():
     parser.add_argument("--discover-score", type=int, default=None, metavar="N",
                         help="Notebooks sorted by ascending score. Defaults to --discover.")
     parser.add_argument("--experiment", action="store_true", help="Run the Wang comparison.")
+    parser.add_argument("--search-workers", type=int, default=1, help="Number of puzzles to search in parallel.")
+    parser.add_argument("--seed-batch", type=int, default=0, help="Rotate the Wang seeds between runs.")
     parser.add_argument("--cohort", choices=("sample", "slack"), default="sample")
     parser.add_argument("--limit", type=int, default=None, help="Slack cohort size. Default 40.")
     parser.add_argument("--offset", type=int, default=0,
                         help="Rotate the slack window by this many ranked puzzles.")
     parser.add_argument("--reference", type=Path, default=None,
-                        help="Adopt shorter programs from this CSV, and rank the search by what remains.")
+                        help="Use verified lengths for ranking. Only the public track may adopt these programs.")
     parser.add_argument("--holdout", action="store_true", help="Exclude the last experiment's topic IDs.")
     parser.add_argument("--seconds", type=int, default=30, help="Time limit per solver invocation.")
     parser.add_argument("--kaggle", default=os.environ.get("SANTA_KAGGLE", "kaggle"))
     submission = parser.add_mutually_exclusive_group()
     submission.add_argument("--check-submit", action="store_true", help="Check upload eligibility without submitting.")
     submission.add_argument("--submit", action="store_true", help="Submit your verified independent result if it improves.")
+    parser.add_argument("--saved-result", action="store_true",
+                        help="Use the saved report and CSV for the submission decision without updating the pool.")
     args = parser.parse_args()
     if (args.submit or args.check_submit) and args.track != "independent":
         parser.error("Kaggle upload and preview are available on the independent track only.")
+    if args.submit and args.candidate:
+        parser.error("Imported candidates cannot be submitted automatically.")
+    if args.saved_result and not (args.submit or args.check_submit):
+        parser.error("Use --saved-result with --submit or --check-submit.")
     discovering = args.discover or args.discover_recent or args.discover_score
     if args.sync and args.track != "public" or discovering and not args.sync:
         parser.error("Use --track public --sync for Kaggle collection.")
-    if (args.seconds < 1 or args.discover < 0 or args.jobs < 1
+    if (args.seconds < 1 or args.discover < 0 or args.jobs < 1 or args.search_workers < 1 or args.seed_batch < 0
             or (args.limit is not None and args.limit < 1)
             or (args.discover_recent is not None and args.discover_recent < 0)
             or (args.discover_score is not None and args.discover_score < 0)
@@ -346,15 +362,11 @@ def main():
         competition_data(args)
     puzzles = {p.id: p for p in elf.read_puzzles(args.puzzles)}
     args.reference_lengths = {}
-    args.reference_programs = None
-    args.reference_origin = None
     args.reference_score = None
     if args.reference is not None:
         reference_programs = elf.read_submission(args.reference)
         args.reference_score = elf.score(list(puzzles.values()), reference_programs)
         args.reference_lengths = {key: len(program) for key, program in reference_programs.items()}
-        args.reference_programs = reference_programs
-        args.reference_origin = {"source": str(args.reference), "file_sha256": elf.sha256(args.reference)}
     if set(puzzles) != {f"scored_{i:04d}" for i in range(1, 1001)}:
         raise ValueError("Expected 1,000 unique official scored IDs.")
     if (args.submit or args.check_submit) and elf.sha256(args.puzzles) != OFFICIAL_PUZZLES_SHA256:
@@ -362,6 +374,8 @@ def main():
     output = args.out / args.track
     output.mkdir(parents=True, exist_ok=True)
     with file_lock(output / ".lock"):
+        if args.saved_result:
+            return submit_saved_result(args, output, puzzles)
         return run(args, output, puzzles)
 
 

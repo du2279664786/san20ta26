@@ -7,11 +7,13 @@ on:
         description: Ranked puzzles to skip before this search window
         required: false
         default: "0"
+      submit:
+        description: Upload an eligible improvement to Kaggle
+        required: false
+        type: boolean
+        default: false
   schedule:
-    - cron: '17 22 * * *'
-    - cron: '17 1 * * *'
     - cron: '17 4 * * *'
-    - cron: '17 7 * * *'
 
 permissions:
   contents: read
@@ -23,7 +25,7 @@ concurrency:
 
 jobs:
   search:
-    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_WANG_ENABLED == 'true') }}
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_WANG_ENABLED != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 160
     defaults:
@@ -62,31 +64,33 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Install the C++ compiler and Kaggle CLI
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y g++
-          python -m pip install 'kaggle==2.2.5' 'six==1.17.0'
+      - name: Install Kaggle CLI
+        run: python -m pip install 'kaggle==2.2.5' 'six==1.17.0'
 
       - name: Restore the latest independent checkpoint
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=santa-independent-state&per_page=20" \
-            --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')"
+          artifact=santa-independent-verified-state
+          run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=50" \
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")][0].workflow_run.id // empty')"
+          # Only this known, pre-public-seeding run can initialize the new artifact lineage.
           if [ -z "$run_id" ]; then
-            echo '::error::Run the independent standard workflow once before Wang search.'
-            exit 1
+            run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49200490571/artifacts" \
+              --jq '[.artifacts[] | select(.id == 16713552365 and .expired == false)][0].workflow_run.id // empty')"
+            artifact=santa-independent-state
           fi
-          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name santa-independent-state \
-            --dir "$RUNNER_TEMP/santa-previous"
-          python -B cloud_state.py restore "$RUNNER_TEMP/santa-previous" --track independent
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$artifact" \
+              --dir "$RUNNER_TEMP/santa-previous"
+            python -B cloud_state.py restore "$RUNNER_TEMP/santa-previous" --track independent
+          fi
 
-      - name: Search one window of puzzles behind the public lengths
+      - name: Optimize the independent programs
+        id: optimize
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
           GH_TOKEN: ${{ github.token }}
-          SCHEDULE: ${{ github.event.schedule }}
           REQUESTED_OFFSET: ${{ inputs.offset }}
         run: |
           if [ -z "$KAGGLE_API_TOKEN" ]; then
@@ -104,33 +108,47 @@ jobs:
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             offset="$REQUESTED_OFFSET"
           else
-            case "$SCHEDULE" in
-              '17 22 * * *') slot=0 ;;
-              '17 1 * * *') slot=1 ;;
-              '17 4 * * *') slot=2 ;;
-              '17 7 * * *') slot=3 ;;
-              *) slot=0 ;;
-            esac
-            day=$((10#$(date -u +%j)))
-            offset=$(( (day % 10) * 80 + slot * 20 ))
+            offset=$(( (GITHUB_RUN_NUMBER - 1) * 20 ))
           fi
           echo "Search offset $offset"
+          bootstrap=()
+          if [ ! -f out/independent/latest/submission.csv ]; then
+            bootstrap=(--bootstrap)
+          fi
           status=0
           python -B main.py --track independent --experiment --cohort slack \
-            --limit 20 --offset "$offset" --seconds 60 --submit "${reference[@]}" || status=$?
+            --limit 20 --offset "$offset" --seconds 45 --search-workers 2 \
+            --seed-batch "$GITHUB_RUN_NUMBER" "${bootstrap[@]}" "${reference[@]}" || status=$?
           if [ "$status" -eq 2 ]; then
-            echo '::warning::Some inputs failed. The verified result is still saved.'
+            echo '::warning::Some searches failed. The verified result will be saved.'
           elif [ "$status" -ne 0 ]; then
             exit "$status"
+          else
+            echo 'submit_ready=true' >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Submit the verified independent result if it improves
+        if: ${{ steps.optimize.outputs.submit_ready == 'true' }}
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          AUTO_SUBMIT: ${{ github.event_name == 'schedule' || inputs.submit == true }}
+        run: |
+          flag=--check-submit
+          if [ "$AUTO_SUBMIT" = "true" ]; then
+            flag=--submit
+          fi
+          python -B main.py --track independent "$flag" --saved-result
+
       - name: Export the independent checkpoint
+        id: export
+        if: ${{ !cancelled() && steps.optimize.outcome == 'success' }}
         run: python -B cloud_state.py export "$RUNNER_TEMP/santa-independent" --track independent
 
       - name: Save the checkpoint for the next run
+        if: ${{ !cancelled() && steps.export.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: santa-independent-state
+          name: santa-independent-verified-state
           path: ${{ runner.temp }}/santa-independent/
           if-no-files-found: error
           retention-days: 30

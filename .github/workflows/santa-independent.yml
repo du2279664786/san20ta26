@@ -2,6 +2,12 @@ name: Santa 2026 independent
 
 on:
   workflow_dispatch:
+    inputs:
+      submit:
+        description: Upload an eligible improvement to Kaggle
+        required: false
+        type: boolean
+        default: false
   schedule:
     - cron: '17 10 * * *'
 
@@ -15,7 +21,7 @@ concurrency:
 
 jobs:
   improve:
-    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_INDEPENDENT_ENABLED == 'true') }}
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_INDEPENDENT_ENABLED != 'false') }}
     runs-on: windows-latest
     timeout-minutes: 360
     defaults:
@@ -68,24 +74,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=santa-independent-state&per_page=20" \
-            --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')"
+          artifact=santa-independent-verified-state
+          run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=50" \
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")][0].workflow_run.id // empty')"
+          # Only this known, pre-public-seeding run can initialize the new artifact lineage.
+          if [ -z "$run_id" ]; then
+            run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49200490571/artifacts" \
+              --jq '[.artifacts[] | select(.id == 16713552365 and .expired == false)][0].workflow_run.id // empty')"
+            artifact=santa-independent-state
+          fi
           if [ -n "$run_id" ]; then
-            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name santa-independent-state \
+            gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --name "$artifact" \
               --dir "$RUNNER_TEMP/santa-previous"
             python -B cloud_state.py restore "$RUNNER_TEMP/santa-previous" --track independent
-          fi
-
-      - name: Fetch the verified public programs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          public_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=santa-public-state&per_page=20" \
-            --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')"
-          if [ -n "$public_id" ]; then
-            gh run download "$public_id" --repo "$GITHUB_REPOSITORY" --name santa-public-state \
-              --dir "$RUNNER_TEMP/santa-public"
-            echo "SANTA_REFERENCE=$RUNNER_TEMP/santa-public/submission.csv" >> "$GITHUB_ENV"
           fi
 
       - name: Run Hansen standard
@@ -98,29 +99,35 @@ jobs:
             echo '::error::Set the KAGGLE_API_TOKEN repository secret before running the independent search.'
             exit 1
           fi
-          reference=()
-          if [ -n "${SANTA_REFERENCE:-}" ]; then
-            reference=(--reference "$SANTA_REFERENCE")
-          fi
-          python -B main.py --track independent --profile standard --bootstrap --hansen-only --jobs 4 "${reference[@]}"
+          python -B main.py --track independent --profile standard --bootstrap --hansen-only --jobs 4
 
-      - name: Verify a finished stage and submit if it is shorter
+      - name: Verify and merge the finished Hansen stage
+        id: optimize
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: python -B main.py --track independent --bootstrap
+
+      - name: Submit the verified independent result if it improves
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+          AUTO_SUBMIT: ${{ github.event_name == 'schedule' || inputs.submit == true }}
         run: |
-          reference=()
-          if [ -n "${SANTA_REFERENCE:-}" ]; then
-            reference=(--reference "$SANTA_REFERENCE")
+          flag=--check-submit
+          if [ "$AUTO_SUBMIT" = "true" ]; then
+            flag=--submit
           fi
-          python -B main.py --track independent --submit "${reference[@]}"
+          python -B main.py --track independent "$flag" --saved-result
 
       - name: Export the independent checkpoint
+        id: export
+        if: ${{ !cancelled() && steps.optimize.outcome == 'success' }}
         run: python -B cloud_state.py export "$RUNNER_TEMP/santa-independent" --track independent
 
       - name: Save the checkpoint for the next run
+        if: ${{ !cancelled() && steps.export.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: santa-independent-state
+          name: santa-independent-verified-state
           path: ${{ runner.temp }}/santa-independent/
           if-no-files-found: error
           retention-days: 30

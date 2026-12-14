@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import cloud_state
 
@@ -155,7 +156,7 @@ class PipelineTest(unittest.TestCase):
         tied = {"scored_0001": 8, "scored_0002": 1, "scored_0003": 1}
         self.assertEqual(search.slack_cohort(args, puzzles, tied)[0]["slack"], ["scored_0001"])
 
-    def test_shorter_reference_programs_replace_the_longer_parent(self):
+    def test_public_reference_cannot_replace_independent_programs(self):
         reference = self.directory / "reference.csv"
         ids = [f"scored_{i:04d}" for i in range(1, 1001)]
         write_csv(reference, ("id", "program"),
@@ -166,7 +167,10 @@ class PipelineTest(unittest.TestCase):
                              text=True, capture_output=True, timeout=25)
         self.assertEqual(run.returncode, 0, run.stderr)
         report = json.loads((self.output / "independent/latest/report.json").read_text())
-        self.assertEqual((report["final"], report["reference_score"]), (1000, 1000))
+        self.assertEqual((report["final"], report["reference_score"]), (2000, 1000))
+        public = self.run_main("--reference", str(reference))
+        self.assertEqual(public.returncode, 0, public.stderr)
+        self.assertEqual(self.report()["final"], 1000)
         longer = self.directory / "longer.csv"
         write_csv(longer, ("id", "program"),
                   ((key, json.dumps([["+", 1, 1, 2], ["+", 0, 0, 3], ["+", 2, 3, 4]])) for key in ids))
@@ -177,6 +181,35 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(kept.returncode, 0, kept.stderr)
         kept_report = json.loads((self.directory / "kept/independent/latest/report.json").read_text())
         self.assertEqual((kept_report["final"], kept_report["reference_score"]), (2000, 3000))
+
+    def test_long_candidate_preserves_a_valid_alternative(self):
+        import main
+
+        key = "scored_0001"
+        puzzles = {puzzle.id: puzzle for puzzle in main.elf.read_puzzles(self.puzzles)}
+        short = (("*", 0, 1, 2),)
+        variant = (("+", 0, 0, 2), ("*", 0, 1, 3))
+        best = {key: (short, {"source": "short"})}
+        alternatives = {key: [(variant, {"source": "variant"})]}
+        long = tuple(("+", 0, 0, index) for index in range(2, 9)) + (("*", 0, 1, 9),)
+        main.elf.check(puzzles[key], long)
+        main.offer(key, long, {"source": "long"}, puzzles, best, alternatives)
+        self.assertEqual(alternatives[key], [(variant, {"source": "variant"})])
+
+    def test_saved_submission_check_preserves_the_search_report(self):
+        import main
+
+        self.assertEqual(self.run_main().returncode, 0)
+        args = SimpleNamespace(puzzles=self.puzzles)
+        puzzles = {puzzle.id: puzzle for puzzle in main.elf.read_puzzles(self.puzzles)}
+        original = (self.latest / "report.json").read_bytes()
+        with mock.patch.object(main, "consider_submission", return_value={"status": "skipped"}) as check:
+            self.assertEqual(main.submit_saved_result(args, self.latest.parent, puzzles), 0)
+        check.assert_called_once()
+        self.assertEqual((self.latest / "report.json").read_bytes(), original)
+        (self.latest / "submission.csv").write_text("corrupt\n")
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            main.submit_saved_result(args, self.latest.parent, puzzles)
 
     def test_windows_replaces_an_existing_directory_link(self):
         import main

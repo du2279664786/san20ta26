@@ -7,7 +7,9 @@ import random
 import shlex
 import subprocess
 import tempfile
-from collections import defaultdict
+import time
+from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 from pathlib import Path
 
 import elf
@@ -100,7 +102,7 @@ def cohort(args, puzzles, alternatives, recent, merged):
     excluded = held_out(args)
     tight = {key for key, count in merged.items() if count == lower_bound(puzzles[key])}
     remaining = set(merged) - excluded - tight
-    rng = random.Random(SEEDS[0])
+    rng = random.Random(SEEDS[0] + args.seed_batch)
 
     def select(keys):
         values = sorted(remaining.intersection(keys))
@@ -133,6 +135,37 @@ def search_one(exe, puzzle, mode, parents, seed, seconds):
     return tape
 
 
+def compare_puzzle(key, puzzle, base, variants, binaries, seeds, seconds, measure_cpu):
+    trials = {}
+    for mode in MODES:
+        parents = [base]
+        if mode == "anneal_seeded":
+            parents.extend(program for program, _ in variants)
+        hashes = [hashlib.sha256(json.dumps(program, separators=(",", ":")).encode()).hexdigest()
+                  for program in parents]
+        earned = base
+        winning_seed = None
+        errors = []
+        timeouts = 0
+        cpu_seconds = 0.0
+        started = time.monotonic()
+        start_cpu = resource.getrusage(resource.RUSAGE_CHILDREN) if measure_cpu else None
+        for seed in seeds:
+            try:
+                tape = search_one(binaries[mode], puzzle, mode, parents, seed, seconds)
+                if len(tape) < len(earned):
+                    earned, winning_seed = tape, seed
+            except subprocess.TimeoutExpired:
+                timeouts += 1
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                errors.append([key, seed, str(error)])
+        if start_cpu is not None:
+            end_cpu = resource.getrusage(resource.RUSAGE_CHILDREN)
+            cpu_seconds = end_cpu.ru_utime + end_cpu.ru_stime - start_cpu.ru_utime - start_cpu.ru_stime
+        trials[mode] = (earned, winning_seed, hashes, errors, timeouts, cpu_seconds, time.monotonic() - started)
+    return key, trials
+
+
 def compare(args, puzzles, best, alternatives, recent, merged, hansen):
     if not args.experiment:
         return {}, {}
@@ -144,40 +177,33 @@ def compare(args, puzzles, best, alternatives, recent, merged, hansen):
         binaries = build(hansen, args.out / "bin")
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return {"error": str(error)}, {}
+    seeds = tuple(seed + args.seed_batch * len(SEEDS) for seed in SEEDS)
     binary_hashes = {mode: elf.sha256(path) for mode, path in binaries.items()}
-    arms = {mode: {"trials": 0, "cpu_seconds": 0.0, "timeouts": 0, "errors": []} for mode in MODES}
-    rows = defaultdict(dict)
+    measure_cpu = resource is not None and args.search_workers == 1
+    arms = {mode: {"trials": 0, "cpu_seconds": 0.0, "solver_seconds": 0.0, "timeouts": 0, "errors": []}
+            for mode in MODES}
+    rows = {}
     changes = {}
-    for keys in groups.values():
-        for key in keys:
+
+    def search(key):
+        return compare_puzzle(key, puzzles[key], best[key][0], alternatives.get(key, []),
+                              binaries, seeds, args.seconds, measure_cpu)
+
+    with ThreadPoolExecutor(max_workers=args.search_workers) as executor:
+        for key, trials in executor.map(search, chain.from_iterable(groups.values())):
             base, origin = best[key]
-            for mode in MODES:
-                parents = [base]
-                if mode == "anneal_seeded":
-                    parents.extend(program for program, _ in alternatives.get(key, []))
-                hashes = [hashlib.sha256(json.dumps(program, separators=(",", ":")).encode()).hexdigest()
-                          for program in parents]
-                earned = base
+            rows[key] = {}
+            for mode, (earned, seed, hashes, errors, timeouts, cpu_seconds, elapsed) in trials.items():
                 arm = arms[mode]
-                for seed in SEEDS:
-                    arm["trials"] += 1
-                    start = resource.getrusage(resource.RUSAGE_CHILDREN) if resource else None
-                    try:
-                        tape = search_one(binaries[mode], puzzles[key], mode, parents, seed, args.seconds)
-                        if len(tape) < len(earned):
-                            earned, winning_seed = tape, seed
-                    except subprocess.TimeoutExpired:
-                        arm["timeouts"] += 1
-                    except (OSError, ValueError, subprocess.SubprocessError) as error:
-                        arm["errors"].append([key, seed, str(error)])
-                    finally:
-                        if start is not None:
-                            end = resource.getrusage(resource.RUSAGE_CHILDREN)
-                            arm["cpu_seconds"] += end.ru_utime + end.ru_stime - start.ru_utime - start.ru_stime
+                arm["trials"] += len(seeds)
+                arm["cpu_seconds"] += cpu_seconds
+                arm["solver_seconds"] += elapsed
+                arm["timeouts"] += timeouts
+                arm["errors"].extend(errors)
                 rows[key][mode] = {"steps": len(earned), "parent_sha256": hashes}
                 if len(earned) < len(changes.get(key, (base,))[0]):
                     changes[key] = (earned, {"source": f"Wang {mode}", "binary_sha256": binary_hashes[mode],
-                                            "seed": winning_seed, "parent_sha256": hashes,
+                                            "seed": seed, "parent_sha256": hashes,
                                             "parent_sources": [origin] + (
                                                 [provenance for _, provenance in alternatives.get(key, [])]
                                                 if mode == "anneal_seeded" else [])})
@@ -188,11 +214,14 @@ def compare(args, puzzles, best, alternatives, recent, merged, hansen):
         arm["improved"] = sum(merged[key] > trials[mode]["steps"] for key, trials in rows.items())
         other = next(other for other in MODES if other != mode)
         arm["unique_saved"] = sum(max(0, trials[other]["steps"] - trials[mode]["steps"]) for trials in rows.values())
-        seconds = arm["cpu_seconds"]
-        arm["saved_per_core_hour"] = round(arm["saved"] * 3600 / seconds, 2) if seconds else None
-        arm["cpu_seconds"] = round(seconds, 3)
-    report = {"cohorts": groups, "at_simple_lower_bound": tight_count, "seeds": SEEDS,
-              "rounds": ROUNDS, "timeout_seconds": args.seconds,
+        cpu_seconds = arm["cpu_seconds"]
+        solver_seconds = arm["solver_seconds"]
+        arm["saved_per_core_hour"] = round(arm["saved"] * 3600 / cpu_seconds, 2) if cpu_seconds else None
+        arm["saved_per_solver_hour"] = round(arm["saved"] * 3600 / solver_seconds, 2) if solver_seconds else None
+        arm["cpu_seconds"] = round(cpu_seconds, 3) if measure_cpu else None
+        arm["solver_seconds"] = round(solver_seconds, 3)
+    report = {"cohorts": groups, "at_simple_lower_bound": tight_count, "seeds": seeds,
+              "rounds": ROUNDS, "timeout_seconds": args.seconds, "workers": args.search_workers,
               "binary_sha256": binary_hashes, "arms": arms, "rows": rows}
     if any(arm["errors"] for arm in arms.values()):
         report["error"] = "Some solver trials failed. See arms for details."

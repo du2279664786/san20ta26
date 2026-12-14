@@ -17,14 +17,14 @@
 
 公开结果在 `out/public/latest/`。完整 CSV 和单题补丁按行验证。坏行保留诊断，合并不会删除原先的有效解。下载缺失或失败会写入报告，仍可用上一轮缓存生成结果。退出码 2 表示本地结果已保存，但同步或实验中有错误。退出码 1 表示本轮未发布结果。
 
-有可用的 C++20 编译器后，运行方案里的 Wang 对照实验。默认用最近有改进的题、等长备选结构不同的题和随机题组成 30 题。两组各用 3 个固定种子，每次最多 30 秒，整体上限约 90 分钟，另计构建与验证。可用 `--seconds 2` 做快速接线测试。
+有可用的 C++20 编译器后，运行方案里的 Wang 对照实验。默认用最近有改进的题、等长备选结构不同的题和随机题组成 30 题。每组使用 3 个种子，每次最多 30 秒。用 `--search-workers` 设置并行题数，用 `--seed-batch` 为后续运行选一组不同的种子。
 
 ```sh
 ./run.sh --track public --experiment
 ./run.sh --track public --experiment --holdout
 ```
 
-先看报告中的 `merge_gain`、`search_gain` 与两组的 `saved_per_core_hour`，再决定扩大哪一组。
+报告分别记录 `merge_gain` 和 `search_gain`。并行运行时可用 `saved_per_solver_hour` 比较每个求解进程累计运行一小时的收益，单进程运行还会记录实际 CPU 核小时收益。
 
 公开路线用于对照。Kaggle 规则 C.14(a) 要求参赛者对提交的原创性及授权权利作出保证。公开 CSV 的指令重放只能验证结果是否合法，提交前仍需确认来源与参赛资格。[比赛规则](https://www.kaggle.com/competitions/santa-2026/rules)
 
@@ -48,14 +48,19 @@
 
 ## GitHub Actions
 
-将部署材料中「1-直接上传」的文件上传至仓库根目录，再在 GitHub 网页创建 `.github/workflows/santa-sync.yml` 和 `.gitignore`。将「2-GitHub 配置」里的 `santa-sync.yml` 和 `gitignore.txt` 分别粘贴到这两个目标文件中。工作流会检出固定版本的三个公开参考仓库，本机的 `tools/`、`.runtime/`、`data/`、`downloads/` 和 `out/` 留在本地。
+设置仓库 Secret `KAGGLE_API_TOKEN` 后，工作流每天在 GitHub Runner 上运行。
 
-1. 到仓库的 **Settings → Secrets and variables → Actions → Secrets**，添加一枚新的 `KAGGLE_API_TOKEN`。
-2. 在默认分支上进入 **Actions → Santa 2026 public refresh → Run workflow** 做首次运行。首次用官方样例兜底，随后恢复最近一次的 `santa-public-state` Artifact 并继续逐题融合。原始比赛题目每次由 Runner 从 Kaggle 获取。
-3. 在 **Actions → 本次运行 → Artifacts** 检查 `submission.csv` 和 `report.json`。再手动运行一次，确认日志恢复了前次产物。
-4. 首次与续跑都正常后，在 **Settings → Secrets and variables → Actions → Variables** 创建 `SANTA_SCHEDULE_ENABLED`，值为 `true`。计划为北京时间每天 09:17，Mac 可以关机。清空变量会暂停计划任务。
+| 北京时间 | 工作流 | 工作内容 |
+| --- | --- | --- |
+| 05:17 | Santa 2026 public refresh | 下载高分和近期更新的 Notebook 输出、Dataset 与固定来源，逐题融合后用 Wang 搜索 |
+| 12:17 | Santa 2026 Wang search | 从独立程序池出发搜索，公开结果只提供题目排序所需的步数 |
+| 18:17 | Santa 2026 independent | 用 Hansen 标准配置构造和改进独立程序 |
 
-这份工作流运行公开同步、融合和双重复验。产物保留 30 天，找不到未过期产物时会从官方样例重建。Kaggle CPU 搜索适合后续单独运行私有 Notebook，产出的候选增量仍由同一套逐题验证合并。Wang 两个实现是 CPU 程序，切换 GPU 需要另外接入能使用 GPU 的算法和单独跑耗时与收益对照。
+独立路线的两份工作流共用一个并发组和同一个历史程序池。定时运行会复验并自动提交符合条件的独立改进。手动运行默认只做提交预检，可在启动时勾选提交选项。公开路线保存独立于提交池的对照与搜索结果。
+
+公开检查点 `santa-public-state` 和独立检查点 `santa-independent-verified-state` 保留 30 天，产物中可以查看每轮的 `report.json`。独立检查点只继承新工作流的验证产物，首次部署可恢复指定的变更前验证结果。如果检查点过期，工作流会重新生成起点。Kaggle API 请求失败时，已验证的搜索结果仍会保存。
+
+在仓库 **Settings → Secrets and variables → Actions → Variables** 把 `SANTA_SCHEDULE_ENABLED`、`SANTA_WANG_ENABLED` 或 `SANTA_INDEPENDENT_ENABLED` 设为 `false`，可以暂停相应的定时工作流。
 
 ```sh
 python3 -B -m unittest -v test_pipeline test_submission
