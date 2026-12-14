@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import cloud_state
 
@@ -77,11 +78,15 @@ class PipelineTest(unittest.TestCase):
     def test_cloud_checkpoint_can_resume_in_an_empty_directory(self):
         first = self.run_main()
         self.assertEqual(first.returncode, 0, first.stderr)
+        journal = self.output / "public" / "submissions.json"
+        journal.write_text('{"kept": true}\n')
         checkpoint = self.directory / "checkpoint"
         cloud_state.export_state(self.output, "public", checkpoint)
+        self.assertEqual((checkpoint / "submissions.json").read_text(), journal.read_text())
         self.assertTrue(all(item.is_file() and not item.is_symlink() for item in checkpoint.iterdir()))
         restarted = self.directory / "other-runner"
         cloud_state.restore_state(restarted, "public", checkpoint)
+        self.assertEqual((restarted / "public/submissions.json").read_text(), journal.read_text())
         run = self.run_main("--out", str(restarted))
         self.assertEqual(run.returncode, 0, run.stderr)
         report = json.loads((restarted / "public/latest/report.json").read_text())
@@ -120,6 +125,78 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(report["merge_gain"], 2)
         self.assertTrue(any(entry["source"].startswith("kernel:") for entry in report["sync"]))
         self.assertTrue(report["origins"]["scored_0001"]["source"].startswith("dataset:"))
+
+    def test_slack_cohort_ranks_the_largest_gap_and_skips_the_bound(self):
+        refused = subprocess.run([sys.executable, "-B", str(MAIN), "--cohort", "slack"],
+                                 text=True, capture_output=True, timeout=20)
+        self.assertNotEqual(refused.returncode, 0, refused.stderr)
+        tools = Path(__file__).resolve().parent.parent / "tools" / "Santa_2026"
+        sys.path.insert(0, str(tools))
+        import search
+
+        def puzzle(targets, seeds):
+            return SimpleNamespace(targets=targets, seeds=seeds)
+
+        puzzles = {
+            "scored_0001": puzzle([6, 7, 8], [6]),
+            "scored_0002": puzzle([6], []),
+            "scored_0003": puzzle([6, 7], [6]),
+        }
+        merged = {"scored_0001": 9, "scored_0002": 1, "scored_0003": 4}
+        args = SimpleNamespace(holdout=False, limit=1, offset=0)
+        groups, tight = search.slack_cohort(args, puzzles, merged)
+        self.assertEqual(groups["slack"], ["scored_0001"])
+        self.assertEqual(tight, 1)
+        args.offset = 1
+        self.assertEqual(search.slack_cohort(args, puzzles, merged)[0]["slack"], ["scored_0003"])
+        args.reference_lengths = {"scored_0001": 8, "scored_0003": 1}
+        args.offset = 0
+        self.assertEqual(search.slack_cohort(args, puzzles, merged)[0]["slack"], ["scored_0003"])
+        tied = {"scored_0001": 8, "scored_0002": 1, "scored_0003": 1}
+        self.assertEqual(search.slack_cohort(args, puzzles, tied)[0]["slack"], ["scored_0001"])
+
+    def test_shorter_reference_programs_replace_the_longer_parent(self):
+        reference = self.directory / "reference.csv"
+        ids = [f"scored_{i:04d}" for i in range(1, 1001)]
+        write_csv(reference, ("id", "program"),
+                  ((key, json.dumps([["*", 0, 1, 2]])) for key in ids))
+        run = subprocess.run([sys.executable, "-B", str(MAIN), "--puzzles", str(self.puzzles),
+                              "--baseline", str(self.baseline), "--reference", str(reference),
+                              "--out", str(self.output), "--track", "independent"],
+                             text=True, capture_output=True, timeout=25)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        report = json.loads((self.output / "independent/latest/report.json").read_text())
+        self.assertEqual((report["final"], report["reference_score"]), (1000, 1000))
+        longer = self.directory / "longer.csv"
+        write_csv(longer, ("id", "program"),
+                  ((key, json.dumps([["+", 1, 1, 2], ["+", 0, 0, 3], ["+", 2, 3, 4]])) for key in ids))
+        kept = subprocess.run([sys.executable, "-B", str(MAIN), "--puzzles", str(self.puzzles),
+                               "--baseline", str(self.baseline), "--reference", str(longer),
+                               "--out", str(self.directory / "kept"), "--track", "independent"],
+                              text=True, capture_output=True, timeout=25)
+        self.assertEqual(kept.returncode, 0, kept.stderr)
+        kept_report = json.loads((self.directory / "kept/independent/latest/report.json").read_text())
+        self.assertEqual((kept_report["final"], kept_report["reference_score"]), (2000, 3000))
+
+    def test_windows_replaces_an_existing_directory_link(self):
+        import main
+
+        output = self.directory / "track"
+        output.mkdir()
+        old = output / "run-old"
+        old.mkdir()
+        (old / "submission.csv").write_text("old\n")
+        latest = output / "latest"
+        latest.symlink_to(old.name, target_is_directory=True)
+        stage = output / "run-new"
+        stage.mkdir()
+        (stage / "submission.csv").write_text("new\n")
+        pointer = stage.with_suffix(".link")
+        with unittest.mock.patch("main.os.name", "nt"):
+            main.publish_latest(pointer, stage, latest)
+        self.assertEqual((latest / "submission.csv").read_text(), "new\n")
+        self.assertEqual(latest.resolve(), stage.resolve())
+        self.assertFalse(pointer.exists())
 
 
 if __name__ == "__main__":
