@@ -30,7 +30,7 @@
 
 ## 公开辅助提交
 
-在 GitHub Actions 的 Santa 2026 public refresh 看 Summary。北京时间每小时第 17 和 47 分钟检查更新。单数小时的第 17 分钟做完整搜索，每天计划 12 轮完整任务和 36 轮轻量任务。公开刷新单独排队，不再排在 Hansen 或 Wang 后面。三条路线只在实际上传时共用 `santa-kaggle-submit`，避免同一分钟交两次。推送代码只预检，手动运行默认允许达标提交。设置仓库变量 `SANTA_ASSISTED_SUBMIT=false` 只预检，设置 `SANTA_SCHEDULE_ENABLED=false` 暂停这条定时路线。
+在 GitHub Actions 的 Santa 2026 public refresh 看 Summary。北京时间每 2 小时第 17 分钟检查更新（01:17、05:17、09:17、13:17、17:17、21:17 做完整搜索，其余偶时段做轻量同步），每天计划 6 轮完整任务和 6 轮轻量任务。公开刷新单独排队，不再排在 Hansen 或 Wang 后面。三条路线只在实际上传时共用 `santa-kaggle-submit`，避免同一分钟交两次。推送代码只预检，手动运行默认允许达标提交。设置仓库变量 `SANTA_ASSISTED_SUBMIT=false` 只预检，设置 `SANTA_SCHEDULE_ENABLED=false` 暂停这条定时路线。
 
 1. 按分数升序查 50 个 Notebook、按最近运行补充最多 30 个不重复的 Notebook，再查最多 20 个数据集。完整任务还检查固定源和最近 20 个讨论。只处理数据，不执行下载的代码。列表有重叠，也可能没有可读输出。按题合并有效程序，保留历史最佳。Summary 中的样本排名只覆盖本轮可验证的高分列表。覆盖不足时查看公开基准 report.json 的 sync 和 inputs，以及辅助结果 report.json 的 coverage。每轮决策同时记录公开榜前 10% 和前 5% 的参考分数和严格超过同分所需的步数。
 2. 参赛候选来自 [Ishan Karnick 的 Frontier Programs](https://www.kaggle.com/datasets/ishankarnick/santa-2026-frontier-programs)、[Alex Chilton 的 Rudolph](https://www.kaggle.com/datasets/alexchilton/santa-2026-rudolph-programs)、[zhurunda](https://www.kaggle.com/datasets/zhurunda/santa-2026-verified-frontier-programs) 和 [viktorbarbarich](https://www.kaggle.com/datasets/viktorbarbarich/santa-2026-value-graph-lns-programs)。检查版本、Apache-2.0 或 CC0-1.0 许可和来源清单。保留 Frontier 的 CREDITS.md 与每题原作者，CC0 部分仍为 CC0。历史解和备选保存在 assisted 检查点。其他来源只参与基准。完整轮会把许可同为 Apache-2.0 或 CC0-1.0、且至少有一题短于当前候选的数据集写进 `admission_candidates`。核对压缩包里的文件名和署名后，再手工加入 `reviewed_sources.json`。
@@ -78,17 +78,17 @@ python3 -B assisted.py --check-submit
 
 | 北京时间 | 工作流 | 工作内容 |
 | --- | --- | --- |
-| 每小时 :17 和 :47 | Santa 2026 public refresh | 单数小时 :17 执行完整搜索，其它轮只增量同步。 发现公开基准，融合有来源记录的程序，重排与轮换搜索，达标后提交 |
-| 12:17 | Santa 2026 Wang search | 从独立程序池出发搜索，公开结果只提供题目排序所需的步数 |
-| 18:17 | Santa 2026 independent | 用 Hansen 标准配置构造和改进独立程序 |
+| 每 2 小时 :17 | Santa 2026 public refresh | 01:17/05:17/09:17/13:17/17:17/21:17 执行完整搜索，其余轮只增量同步。发现公开基准，融合有来源记录的程序，重排与轮换搜索，达标后提交 |
+| 12:17（默认关闭） | Santa 2026 Wang search | 需设置 `SANTA_WANG_ENABLED=true` 才定时启动；也可手动触发。从独立程序池出发搜索 |
+| 18:17（默认关闭） | Santa 2026 independent | 需设置 `SANTA_INDEPENDENT_ENABLED=true` 才定时启动；也可手动触发。用 Hansen 标准配置构造和改进独立程序 |
 
 Wang 和 Hansen 分开计算，共用独立历史程序池。提交任务在锁内与最新独立检查点逐题合并，再复核并发布，避免两个并发结果互相覆盖。定时运行会复验并自动提交符合条件的独立改进。手动运行默认只做提交预检，可在启动时勾选提交选项。公开基准和公开辅助路线各自保存，后者手动启动默认勾选提交。
 
 默认分支更新搜索或工作流代码时，公开与 Wang 工作流会运行小规模云端验证。该事件只做提交预检。
 
-公开检查点 `santa-public-state` 和 `santa-assisted-state` 完整轮请求保留 90 天，轻量轮 3 天，独立检查点 `santa-independent-verified-state` 请求保留 30 天，产物中可以查看每轮的 `report.json`。独立检查点只继承新工作流的验证产物，首次部署可恢复指定的变更前验证结果。如果检查点过期，工作流会重新生成起点。Kaggle API 请求失败时，已验证的搜索结果仍会保存。
+公开检查点 `santa-public-state` 和 `santa-assisted-state` 完整轮保留 14 天，轻量轮 2 天，独立检查点 `santa-independent-verified-state` 保留 14 天，产物中可以查看每轮的 `report.json`。独立检查点只继承新工作流的验证产物，首次部署可恢复指定的变更前验证结果。如果检查点过期，工作流会重新生成起点。Kaggle API 请求失败时，已验证的搜索结果仍会保存。
 
-在仓库 **Settings → Secrets and variables → Actions → Variables** 把 `SANTA_SCHEDULE_ENABLED`、`SANTA_WANG_ENABLED` 或 `SANTA_INDEPENDENT_ENABLED` 设为 `false`，可以暂停相应的定时工作流。
+在仓库 **Settings → Secrets and variables → Actions → Variables** 把 `SANTA_SCHEDULE_ENABLED` 设为 `false` 可暂停公开刷新定时任务；把 `SANTA_WANG_ENABLED` 或 `SANTA_INDEPENDENT_ENABLED` 设为 `true` 才启用对应的独立路线定时任务。
 
 ```sh
 python3 -B -m unittest -v test_pipeline test_submission test_assisted test_upgrade

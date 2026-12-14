@@ -194,7 +194,7 @@ def optimize(args, puzzles, best, alternatives, changed, visits, week):
             def worker(key):
                 seed = (args.batch * 1009 + int(key[-4:])) % 2**32
                 parents = [best[key]]
-                if mode in ("anneal_seeded", "reschedule"):
+                if mode in ("anneal_seeded", "reschedule", "closure_pair", "recipes"):
                     parents += alternatives.get(key, [])
                 tapes = [p[0] for p in parents]
                 start = time.monotonic()

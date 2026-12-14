@@ -151,6 +151,35 @@ class UpgradeTest(unittest.TestCase):
         for mode,puzzle,tape in cases:
             result=search.search_one(binaries[mode],puzzle,mode,[tape],777,5,1000)
             self.assertLess(main.elf.check(puzzle,result),len(tape))
+        # Multi-parent support: p0 has no shared non-target node (4 is only used by 8=4+4),
+        # so closure_pair cannot shorten p0 alone, but should still shorten via alt_tape in parents[1].
+        puzzle = main.elf.Puzzle("c2", (2, 3, 5), (6, 8), 50)
+        p0 = (("*", 0, 1, 3), ("*", 0, 0, 4), ("+", 4, 4, 5))
+        alt_tape = (("+", 0, 0, 3), ("+", 3, 0, 4), ("*", 3, 0, 5))
+        self.assertEqual(len(search.search_one(binaries["closure_pair"], puzzle, "closure_pair", [p0], 777, 5, 1000)), len(p0))
+        result = search.search_one(binaries["closure_pair"], puzzle, "closure_pair", [p0, alt_tape], 777, 5, 1000)
+        self.assertLess(main.elf.check(puzzle, result), len(p0))
+
+    def test_assisted_passes_alternatives_to_neighborhood_modes(self):
+        keys = [f"scored_{i:04d}" for i in range(1, 3)]
+        base = (("+", 0, 1, 2), ("+", 0, 0, 3))
+        alt = (("+", 0, 0, 2), ("+", 0, 1, 3))
+        best = {k: (base, {"source": "a"}) for k in keys}
+        alternatives = {keys[0]: [(alt, {"source": "b"})]}
+        args = NS(out=self.path, workers=1, batch=1, limit=2, rounds=50)
+        seen_parents = {}
+        def solve(exe, puzzle, mode, parents, seed, seconds, rounds):
+            if puzzle == keys[0]:
+                seen_parents[mode] = parents
+            return base
+        with patch.object(search, "build", return_value={m: Path(__file__) for m in
+                ("reschedule", "incremental", "anneal_seeded", "closure_pair", "recipes")}), \
+             patch.object(search, "search_one", side_effect=solve), patch.object(main, "offer"), \
+             patch.object(assisted, "plan", return_value=keys):
+            assisted.optimize(args, {k: k for k in keys}, best, alternatives, set(), {}, {})
+        for mode in ("reschedule", "anneal_seeded", "closure_pair", "recipes"):
+            self.assertEqual(seen_parents[mode], [base, alt], mode)
+        self.assertEqual(seen_parents["incremental"], [base])
 
     def test_same_parents_and_single_winner_with_partial_probes(self):
         keys = [f"scored_{i:04d}" for i in range(1, 41)]
