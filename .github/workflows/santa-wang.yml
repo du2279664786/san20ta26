@@ -28,7 +28,7 @@ permissions:
   actions: read
 
 concurrency:
-  group: santa-independent
+  group: ${{ github.event_name == 'push' && 'santa-independent-validation' || 'santa-independent' }}
   cancel-in-progress: false
 
 jobs:
@@ -160,7 +160,7 @@ jobs:
         if: ${{ !cancelled() && steps.export.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: santa-independent-verified-state
+          name: ${{ github.event_name == 'push' && 'santa-independent-validation-state' || 'santa-independent-verified-state' }}
           path: ${{ runner.temp }}/santa-independent/
           if-no-files-found: error
           retention-days: 30
