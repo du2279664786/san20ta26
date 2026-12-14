@@ -97,9 +97,12 @@ def consider_submission(args, output, csv_path, report, *, assisted=False):
                 dirty = True
     if dirty and args.submit:
         save_journal(journal, attempts)
-    if sha in attempts or message in remote or any(
-            f"sha256:{sha}" in str(row.get("description")) for row in history):
-        return {"status": "skipped", "reason": "candidate already attempted", "score": score}
+    existing = next((row for row in history if f"sha256:{sha}" in str(row.get("description"))), None)
+    if sha in attempts or existing is not None:
+        previous = existing or {}
+        return {"status": "skipped", "reason": "candidate already attempted", "score": score,
+                "kaggle_best": min((s for row in history if (s := public_score(row)) is not None), default=None),
+                "ref": previous.get("ref"), "actual": public_score(previous)}
     if len(history) >= HISTORY_LIMIT:
         return {"status": "skipped", "reason": "Kaggle history reached the listing limit", "score": score}
     if any(attempt["status"] == "unconfirmed" for attempt in attempts.values()):

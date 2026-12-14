@@ -71,3 +71,23 @@ class AssistedTest(unittest.TestCase):
         (folder/"source.json").write_text(json.dumps(dict(version="1",owner="ishankarnick",licenses=["other"])))
         with self.assertRaisesRegex(ValueError,"license"):
             assisted.load_source(self.out,ref,{})
+
+    def test_recent_window_refills_after_overlap(self):
+        import kaggle_sources as ks
+        args = SimpleNamespace(discover=0, discover_score=2, discover_recent=2)
+        sources, report = {}, []
+        rows = [{"ref": "a/"+name} for name in "abcd"]
+        with patch.object(ks,"read_json",side_effect=[rows[:2],rows,[],[]]) as read:
+            ks.discover(args,sources,report)
+        self.assertEqual(len(sources), 4)
+        self.assertEqual(read.call_args_list[1].args[-1], "4")
+        self.assertEqual(report[1]["refs"], ["a/c","a/d"])
+
+    def test_medal_comparison_uses_strict_improvement_over_ties(self):
+        import zipfile
+        path = self.out/"board.zip"
+        with zipfile.ZipFile(path,"w") as z:
+            z.writestr("scores.csv","Score\n"+"90\n"*50+"100\n"*60+"200\n"*890)
+        stats = assisted.standing(path,100)
+        self.assertEqual((stats["ahead"],stats["tied"]), (50,60))
+        self.assertEqual((stats["to_beat_bronze"],stats["to_beat_silver"]), (1,11))

@@ -82,7 +82,8 @@ def benchmark(public, puzzles):
             notebook_scores[name] = min(found)
     if scores and report["final"] > min(scores):
         raise ValueError("Public fusion regressed against a verified input")
-    return report, {"listed": len(refs), "downloaded": hits,
+    recent = next((r["refs"] for r in rows if r["source"] == "discover kernels dateRun" and "refs" in r), [])
+    return report, {"listed": len(refs), "recent_unique": len(set(recent)-set(refs)), "downloaded": hits,
                     "source_errors": sum("error" in r for r in rows),
                     "full_files": len(scores), "best_file": min(scores, default=None),
                     "top_scores": notebook_scores}
@@ -222,12 +223,13 @@ def describe(report):
     coverage = report["coverage"]
     nb = coverage["top_scores"]
     better = sum(v < report["final"] for v in nb.values())
-    position = f"并列或单独第 {1+better} / {len(nb)+1}" if nb else "无完整样本，暂停上传"
+    tie = "并列" if report["final"] in nb.values() else ""
+    position = f"{tie}第 {1+better} / {len(nb)+1}" if nb else "无完整样本，暂停上传"
     return [
         "### Santa 2026 公开辅助路线",
         f"- 高分列表 {coverage['listed']} 个，取得 CSV 的来源 {coverage['downloaded']} 个，"
         f"全渠道可覆盖 1000 题的不同文件 {coverage['full_files']} 份，来源异常 {coverage['source_errors']} 个。",
-        f"- 本轮高分 Notebook 中能完整复验 {len(nb)} 份，候选加入样本后 {position}。",
+        f"- 本轮高分 Notebook 中能完整复验 {len(nb)} 份，候选加入样本后{position}。",
         f"- 本轮完整文件最佳 {coverage['best_file']}，公开逐题融合及历史最佳 {report['benchmark']}。",
         f"- 有来源记录的候选，上轮 {report['before']}，本轮融合 {report['merged']}，搜索后 {report['final']}。"
         f" 相对公开基准 {report['final'] - report['benchmark']:+d} 步（越低越好）。",
@@ -253,6 +255,37 @@ def confirm(args, decision):
     decision["status"] = "accepted_pending"
 
 
+def standing(path, score):
+    with zipfile.ZipFile(path) as z:
+        entry = next(e for e in z.infolist() if e.filename.endswith(".csv"))
+        if entry.file_size > 32_000_000:
+            raise ValueError("Unexpected leaderboard size")
+        with z.open(entry) as raw:
+            rows = csv.DictReader(io.TextIOWrapper(raw, encoding="utf-8-sig"))
+            scores = sorted(int(row["Score"]) for row in rows)
+    if len(scores) < 1000:
+        raise ValueError("Expected at least 1,000 teams")
+    bronze, silver = scores[len(scores)//10-1], scores[len(scores)//20-1]
+    return {"teams": len(scores), "ahead": sum(x < score for x in scores), "tied": scores.count(score),
+            "bronze": bronze, "silver": silver, "to_beat_bronze": max(0,score-bronze+1),
+            "to_beat_silver": max(0,score-silver+1)}
+
+
+def show_standing(args, score):
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            call(args, "competitions", "leaderboard", COMPETITION, "-d", "-p", d, "-q")
+            stats = standing(Path(d) / (COMPETITION + ".zip"), score)
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError, StopIteration, zipfile.BadZipFile):
+        summary(["- 暂时无法获取排行榜，不影响本次提交判断。"])
+        return None
+    summary([f"- 公开榜共 {stats['teams']} 队，优于候选 {stats['ahead']} 队，同分 {stats['tied']} 队。",
+             f"- 当前前 10% 参考分 {stats['bronze']}，前 5% 参考分 {stats['silver']}。"
+             f"要严格超过这两条线，候选还需分别减少 {stats['to_beat_bronze']} 和 {stats['to_beat_silver']} 步。"
+             "仅供参考，最终奖牌看比赛结算。"])
+    return stats
+
+
 def decide(args, output, report):
     path = output / "latest/submission.csv"
     if time.time() - report["built_at"] > 7200 or report["built_at"] > time.time() + 60:
@@ -269,8 +302,9 @@ def decide(args, output, report):
              f"账号提交前最佳 {decision.get('kaggle_best','—')}，提交编号 {decision.get('ref','—')}，"
              f"实际得分 {decision.get('actual','—')}。"])
     print(json.dumps({"kaggle_submission": decision}), flush=True)
+    decision["standings"] = show_standing(args, report["final"])
     (output / "decision.json").write_text(json.dumps(decision, indent=2))
-    if decision["status"] == "scoring_error" or decision.get("actual", report["final"]) != report["final"]:
+    if decision["status"] == "scoring_error" or decision.get("actual") not in (None, report["final"]):
         raise ValueError("Kaggle score differs from local verification or scoring failed")
 
 

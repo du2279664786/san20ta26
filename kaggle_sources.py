@@ -64,23 +64,25 @@ def discover(args, sources, report):
     dataset_limit = bounded(args.discover)
     recent_limit = bounded(args.discover if args.discover_recent is None else args.discover_recent)
     score_limit = bounded(args.discover if args.discover_score is None else args.discover_score)
-    notebook_groups = []
+    seen = set()
     for sort, limit in (("scoreAscending", score_limit), ("dateRun", recent_limit)):
         if limit <= 0:
             continue
         try:
             rows = read_json(args, "kernels", "list", "--competition", COMPETITION,
-                             "--sort-by", sort, "--page-size", str(limit))
-            notebook_groups.append(rows[:limit])
-            report.append({"source": f"discover kernels {sort}", "status": "listed",
-                           "refs": [row.get("ref") for row in rows[:limit]]})
+                             "--sort-by", sort, "--page-size", str(limit + len(seen)))
+            refs = []
+            for row in rows:
+                ref = row.get("ref") or ""
+                if REF.fullmatch(ref) and ref not in seen:
+                    sources["kernel", ref] = row.get("lastRunTime")
+                    refs.append(ref)
+                    seen.add(ref)
+                if len(refs) >= limit:
+                    break
+            report.append({"source": f"discover kernels {sort}", "status": "listed", "refs": refs})
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             report.append({"source": f"discover kernels {sort}", "error": str(error)})
-    for group in notebook_groups:
-        for row in group:
-            ref = row.get("ref", "")
-            if REF.fullmatch(ref):
-                sources["kernel", ref] = row.get("lastRunTime")
     try:
         rows = read_json(args, "datasets", "list", "-s", "santa 2026", "--sort-by", "updated")
         for row in rows[:dataset_limit]:
