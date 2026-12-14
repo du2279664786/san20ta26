@@ -76,6 +76,18 @@ jobs:
             python -B cloud_state.py restore "$RUNNER_TEMP/santa-previous" --track independent
           fi
 
+      - name: Fetch the verified public programs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          public_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=santa-public-state&per_page=20" \
+            --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')"
+          if [ -n "$public_id" ]; then
+            gh run download "$public_id" --repo "$GITHUB_REPOSITORY" --name santa-public-state \
+              --dir "$RUNNER_TEMP/santa-public"
+            echo "SANTA_REFERENCE=$RUNNER_TEMP/santa-public/submission.csv" >> "$GITHUB_ENV"
+          fi
+
       - name: Run Hansen standard
         timeout-minutes: 330
         continue-on-error: true
@@ -86,12 +98,21 @@ jobs:
             echo '::error::Set the KAGGLE_API_TOKEN repository secret before running the independent search.'
             exit 1
           fi
-          python -B main.py --track independent --profile standard --bootstrap --hansen-only --jobs 4
+          reference=()
+          if [ -n "${SANTA_REFERENCE:-}" ]; then
+            reference=(--reference "$SANTA_REFERENCE")
+          fi
+          python -B main.py --track independent --profile standard --bootstrap --hansen-only --jobs 4 "${reference[@]}"
 
       - name: Verify a finished stage and submit if it is shorter
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: python -B main.py --track independent --submit
+        run: |
+          reference=()
+          if [ -n "${SANTA_REFERENCE:-}" ]; then
+            reference=(--reference "$SANTA_REFERENCE")
+          fi
+          python -B main.py --track independent --submit "${reference[@]}"
 
       - name: Export the independent checkpoint
         run: python -B cloud_state.py export "$RUNNER_TEMP/santa-independent" --track independent
