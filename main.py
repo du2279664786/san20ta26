@@ -320,7 +320,8 @@ def main():
         parser.error("Each --candidate path must exist.")
     if args.reference is not None and not args.reference.is_file():
         parser.error("--reference must be an existing CSV file.")
-    if not args.puzzles.exists() and (args.sync or args.bootstrap or args.profile != "quick" or args.hansen_only):
+    if not args.puzzles.exists() and (args.sync or args.bootstrap or args.profile != "quick"
+                                      or args.hansen_only or args.experiment):
         from kaggle_sources import competition_data
 
         competition_data(args)
