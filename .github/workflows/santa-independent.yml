@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   improve:
-    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_INDEPENDENT_ENABLED != 'false') }}
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.SANTA_INDEPENDENT_ENABLED == 'true') }}
     runs-on: windows-latest
     timeout-minutes: 360
     defaults:
@@ -70,13 +70,22 @@ jobs:
             exit 1
           fi
 
+      - name: Require KAGGLE_API_TOKEN
+        env:
+          KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
+        run: |
+          if [ -z "$KAGGLE_API_TOKEN" ]; then
+            echo '::error::Set the KAGGLE_API_TOKEN repository secret before running the independent search.'
+            exit 1
+          fi
+
       - name: Restore the latest independent checkpoint
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           artifact=santa-independent-verified-state
           run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=50" \
-            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")][0].workflow_run.id // empty')"
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | max_by(.created_at).workflow_run.id // empty')"
           # Only this known, pre-public-seeding run can initialize the new artifact lineage.
           if [ -z "$run_id" ]; then
             run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49200490571/artifacts" \
@@ -90,22 +99,26 @@ jobs:
           fi
 
       - name: Run Hansen standard
+        id: hansen
         timeout-minutes: 330
         continue-on-error: true
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: |
-          if [ -z "$KAGGLE_API_TOKEN" ]; then
-            echo '::error::Set the KAGGLE_API_TOKEN repository secret before running the independent search.'
-            exit 1
-          fi
-          python -B main.py --track independent --profile standard --bootstrap --hansen-only --jobs 4
+        run: python -B main.py --track independent --profile standard --bootstrap --hansen-only --jobs 4
 
       - name: Verify and merge the finished Hansen stage
         id: optimize
         env:
           KAGGLE_API_TOKEN: ${{ secrets.KAGGLE_API_TOKEN }}
-        run: python -B main.py --track independent --bootstrap
+        run: |
+          if [ "${{ steps.hansen.outcome }}" != "success" ]; then
+            if [ ! -f data/independent.csv ]; then
+              echo '::error::Hansen failed before producing data/independent.csv.'
+              exit 1
+            fi
+            echo '::warning::Hansen did not finish cleanly (likely hit the 330m timeout); verifying saved baseline.'
+          fi
+          python -B main.py --track independent --bootstrap
 
       - name: Export the independent checkpoint
         id: export
@@ -119,7 +132,7 @@ jobs:
           name: santa-independent-pending
           path: ${{ runner.temp }}/santa-independent/
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 1
 
   submit:
     needs: improve
@@ -205,4 +218,4 @@ jobs:
           name: santa-independent-verified-state
           path: ${{ runner.temp }}/independent-submitted/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14

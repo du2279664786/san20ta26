@@ -24,10 +24,11 @@ on:
       - 'kaggle_sources.py'
       - 'cloud_state.py'
   schedule:
-    - cron: '47 * * * *'
-    - cron: '17 0,2,4,6,8,10,12,14,16,18,20,22 * * *'
-    # UTC odd hours also land on odd hours in Beijing (UTC+8).
-    - cron: '17 1,3,5,7,9,11,13,15,17,19,21,23 * * *'
+    # Every 2 hours (12 runs/day): 6 full runs + 6 light runs.
+    # Avoids 30-min queue collisions and stays inside GitHub Free private repo quotas.
+    - cron: '17 3,7,11,15,19,23 * * *'
+    # Full runs at Beijing (UTC+8) 01:17, 05:17, 09:17, 13:17, 17:17, 21:17.
+    - cron: '17 1,5,9,13,17,21 * * *'
 
 permissions:
   contents: read
@@ -48,7 +49,7 @@ jobs:
         working-directory: project
     env:
       CXX: g++
-      LIGHT: ${{ github.event_name == 'schedule' && github.event.schedule != '17 1,3,5,7,9,11,13,15,17,19,21,23 * * *' }}
+      LIGHT: ${{ github.event_name == 'schedule' && github.event.schedule != '17 1,5,9,13,17,21 * * *' }}
       SANTA_TOOLS_DIR: ${{ github.workspace }}/tools
 
     steps:
@@ -133,7 +134,7 @@ jobs:
           name: santa-public-state
           path: ${{ runner.temp }}/santa-state/
           if-no-files-found: error
-          retention-days: ${{ env.LIGHT == 'true' && 3 || 90 }}
+          retention-days: ${{ env.LIGHT == 'true' && 2 || 14 }}
 
       - name: Merge attributed sources, reschedule all puzzles and deepen the rotating sample
         id: solve
@@ -162,7 +163,7 @@ jobs:
           name: santa-assisted-pending
           path: ${{ runner.temp }}/assisted/
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 1
 
   submit:
     needs: refresh
@@ -244,4 +245,4 @@ jobs:
           name: santa-assisted-state
           path: ${{ runner.temp }}/assisted-submitted/
           if-no-files-found: error
-          retention-days: ${{ github.event_name == 'schedule' && github.event.schedule != '17 1,3,5,7,9,11,13,15,17,19,21,23 * * *' && 3 || 90 }}
+          retention-days: ${{ github.event_name == 'schedule' && github.event.schedule != '17 1,5,9,13,17,21 * * *' && 2 || 14 }}

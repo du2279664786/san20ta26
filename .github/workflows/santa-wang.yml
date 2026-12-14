@@ -35,7 +35,7 @@ jobs:
   search:
     outputs:
       submit_ready: ${{ steps.optimize.outputs.submit_ready }}
-    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name != 'schedule' || vars.SANTA_WANG_ENABLED != 'false') }}
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name != 'schedule' || vars.SANTA_WANG_ENABLED == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 160
     defaults:
@@ -83,7 +83,7 @@ jobs:
         run: |
           artifact=santa-independent-verified-state
           run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$artifact&per_page=50" \
-            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")][0].workflow_run.id // empty')"
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | max_by(.created_at).workflow_run.id // empty')"
           # Only this known, pre-public-seeding run can initialize the new artifact lineage.
           if [ -z "$run_id" ]; then
             run_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/49200490571/artifacts" \
@@ -109,7 +109,7 @@ jobs:
           fi
           reference=()
           public_id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=santa-public-state&per_page=20" \
-            --jq '[.artifacts[] | select(.expired == false)][0].workflow_run.id // empty')"
+            --jq '[.artifacts[] | select(.expired == false and .workflow_run.head_branch == "main")] | max_by(.created_at).workflow_run.id // empty')"
           if [ -n "$public_id" ]; then
             gh run download "$public_id" --repo "$GITHUB_REPOSITORY" --name santa-public-state \
               --dir "$RUNNER_TEMP/santa-public"
@@ -153,7 +153,7 @@ jobs:
           name: santa-independent-pending
           path: ${{ runner.temp }}/santa-independent/
           if-no-files-found: error
-          retention-days: 2
+          retention-days: 1
 
   submit:
     needs: search
@@ -239,4 +239,4 @@ jobs:
           name: ${{ github.event_name == 'push' && 'santa-independent-validation-state' || 'santa-independent-verified-state' }}
           path: ${{ runner.temp }}/independent-submitted/
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
